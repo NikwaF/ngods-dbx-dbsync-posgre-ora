@@ -1,5 +1,6 @@
 <script lang="ts">
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
+  import DeployModal from "./lib/DeployModal.svelte";
   import DiffViewer from "./lib/DiffViewer.svelte";
   import FuzzyFinder from "./lib/FuzzyFinder.svelte";
   import SettingsModal from "./lib/SettingsModal.svelte";
@@ -107,6 +108,7 @@
 
   // Modals
   let fuzzyOpen = $state(false);
+  let deployOpen = $state(false);
   let settingsOpen = $state(false);
   let editingWorkspace = $state<WorkspaceMapping | null>(null);
   let confirmState = $state<{
@@ -912,6 +914,15 @@
         </button>
       {/if}
       <button
+        class="dbx-btn dbx-btn--ghost"
+        type="button"
+        disabled={!activeWorkspace}
+        onclick={() => (deployOpen = true)}
+        title="Detect local Git → DB drift & generate migration SQL"
+      >
+        ↑ Deploy
+      </button>
+      <button
         class="dbx-btn dbx-btn--primary"
         type="button"
         disabled={!activeWorkspace || syncing}
@@ -1194,6 +1205,14 @@
   workspaceId={activeWorkspaceId}
   onClose={() => (fuzzyOpen = false)}
   onSelectPath={openFilePreview}
+/>
+
+<DeployModal
+  open={deployOpen}
+  workspace={activeWorkspace}
+  onClose={() => (deployOpen = false)}
+  onToast={showToast}
+  onVerifyResync={() => handleSyncNow(false)}
 />
 
 <SettingsModal

@@ -210,6 +210,18 @@ func (s *Service) Diff(ctx context.Context, repoPath, relPath string, staged boo
 	return out, nil
 }
 
+// ShowFileAtHEAD returns the committed content of relPath at HEAD (used for table migration diffs).
+func (s *Service) ShowFileAtHEAD(ctx context.Context, repoPath, relPath string) (string, error) {
+	if relPath == "" {
+		return "", errors.New("path is required")
+	}
+	out, stderr, err := s.run(ctx, repoPath, "show", "HEAD:"+filepath.ToSlash(relPath))
+	if err != nil {
+		return "", fmt.Errorf("git show HEAD:%s failed: %s", relPath, strings.TrimSpace(stderr))
+	}
+	return out, nil
+}
+
 func formatNewFileDiff(relPath, content string) string {
 	norm := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")

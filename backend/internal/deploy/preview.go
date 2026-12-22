@@ -1,0 +1,541 @@
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ngods/dbsync-dbx/internal/config"
+	"github.com/ngods/dbsync-dbx/internal/ddl"
+)
+
+// HEADReader reads a file's previous committed content (e.g., git show HEAD:<path>).
+type HEADReader interface {
+	ShowFileAtHEAD(ctx context.Context, repoPath, relPath string) (string, error)
+}
+
+// PreviewOptions configures SQL migration / deploy script generation.
+type PreviewOptions struct {
+	Paths           []string `json:"paths,omitempty"`
+	IncludeDrops    bool     `json:"includeDrops,omitempty"`
+	WrapTransaction bool     `json:"wrapTransaction,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
+}
+
+// DeployPreview contains the generated migration script and safety metadata.
+type DeployPreview struct {
+	Dialect        string   `json:"dialect"`
+	SQL            string   `json:"sql"`
+	StatementCount int      `json:"statementCount"`
+	Warnings       []string `json:"warnings"`
+	FilesIncluded  []string `json:"filesIncluded"`
+	HasDestructive bool     `json:"hasDestructive"`
+	GeneratedAt    string   `json:"generatedAt"`
+}
+
+var (
+	reCreateStart = regexp.MustCompile(`(?i)^(\s*CREATE\s+)((?:OR\s+REPLACE\s+)?)((?:EDITIONABLE\s+|NONEDITIONABLE\s+|FORCE\s+|NOFORCE\s+)*(?:VIEW|PROCEDURE|FUNCTION|PACKAGE\s+BODY|PACKAGE|TRIGGER|TYPE\s+BODY|TYPE)\b)`)
+	reTableBody   = regexp.MustCompile(`(?is)\bCREATE\s+(?:GLOBAL\s+TEMPORARY\s+|UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[^\s(]+\s*\((.*)\)\s*(?:;|$)`)
+	reCommentLine = regexp.MustCompile(`(?m)^\s*--.*$`)
+)
+
+// BuildDeployPreview produces a reviewable, dependency-ordered SQL deploy script for selected drift items.
+func BuildDeployPreview(
+	ctx context.Context,
+	ws config.WorkspaceMapping,
+	cfg config.TeamConfig,
+	head HEADReader,
+	items []DriftItem,
+	opts PreviewOptions,
+) *DeployPreview {
+	selected := filterSelectedItems(items, opts.Paths)
+	ordered := make([]DriftItem, len(selected))
+	copy(ordered, selected)
+	sort.Slice(ordered, func(i, j int) bool {
+		pi, pj := deployOrder(ordered[i]), deployOrder(ordered[j])
+		if pi != pj {
+			return pi < pj
+		}
+		return ordered[i].Path < ordered[j].Path
+	})
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	preview := &DeployPreview{
+		Dialect:       cfg.Dialect,
+		Warnings:      []string{},
+		FilesIncluded: make([]string, 0, len(ordered)),
+		GeneratedAt:   now,
+	}
+
+	var b strings.Builder
+	b.WriteString("-- =====================================================================\n")
+	b.WriteString(fmt.Sprintf("-- DB Git Sync — Deploy / Migration Script (%s)\n", strings.ToUpper(cfg.Dialect)))
+	b.WriteString(fmt.Sprintf("-- Workspace : %s (%s)\n", ws.Name, ws.Environment))
+	if opts.Branch != "" {
+		b.WriteString(fmt.Sprintf("-- Branch    : %s\n", opts.Branch))
+	}
+	b.WriteString(fmt.Sprintf("-- Generated : %s\n", now))
+	b.WriteString(fmt.Sprintf("-- Objects   : %d\n", len(ordered)))
+	b.WriteString("-- NOTE      : DBX Host API (host.data:read) is read-only. Review and\n")
+	b.WriteString("--             execute in a DBX SQL Editor tab; Live sync reconciles.\n")
+	b.WriteString("-- =====================================================================\n\n")
+
+	if len(ordered) == 0 {
+		b.WriteString("-- No drift items selected.\n")
+		preview.SQL = b.String()
+		return preview
+	}
+
+	useTx := cfg.Dialect == config.DialectPostgres && opts.WrapTransaction
+	if useTx {
+		b.WriteString("BEGIN;\n\n")
+	} else if cfg.Dialect == config.DialectOracle {
+		preview.Warnings = append(preview.Warnings, "Oracle DDL statements auto-commit implicitly and cannot be rolled back inside a transaction.")
+	}
+
+	for _, item := range ordered {
+		preview.FilesIncluded = append(preview.FilesIncluded, item.Path)
+		header := fmt.Sprintf("-- [%s] %s (%s)", strings.ToUpper(string(item.Kind)), item.Path, item.Type)
+		b.WriteString(header + "\n")
+
+		switch item.Kind {
+		case DriftDeleted:
+			stmt := buildDropStatement(cfg.Dialect, item)
+			if opts.IncludeDrops {
+				b.WriteString(stmt + "\n\n")
+				preview.StatementCount++
+				preview.HasDestructive = true
+			} else {
+				b.WriteString("-- [SAFETY] Destructive DROP is commented out by default.\n")
+				b.WriteString("-- " + stmt + "\n\n")
+				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Commented DROP for deleted object %s (enable 'Include destructive DROP' to uncomment).", item.Path))
+			}
+
+		case DriftAdded:
+			raw, err := os.ReadFile(ddl.AbsolutePath(ws.RepoPath, item.Path))
+			if err != nil {
+				b.WriteString(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
+				continue
+			}
+			stmt := formatDeployStatement(string(raw), cfg.Dialect, item.Type, true)
+			b.WriteString(stmt + "\n\n")
+			preview.StatementCount++
+
+		case DriftModified:
+			raw, err := os.ReadFile(ddl.AbsolutePath(ws.RepoPath, item.Path))
+			if err != nil {
+				b.WriteString(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
+				continue
+			}
+			curSQL := string(raw)
+			if isReplaceableType(item.Type) {
+				stmt := formatDeployStatement(curSQL, cfg.Dialect, item.Type, true)
+				b.WriteString(stmt + "\n\n")
+				preview.StatementCount++
+			} else if item.Type == ddl.TypeTable {
+				diffSQL, diffStmts, diffWarns, destructive := buildTableMigration(ctx, ws.RepoPath, head, cfg.Dialect, item, curSQL, opts.IncludeDrops)
+				b.WriteString(diffSQL + "\n\n")
+				preview.StatementCount += diffStmts
+				preview.Warnings = append(preview.Warnings, diffWarns...)
+				if destructive {
+					preview.HasDestructive = true
+				}
+			} else if item.Type == ddl.TypeMaterializedView {
+				dropStmt := buildDropStatement(cfg.Dialect, item)
+				if opts.IncludeDrops {
+					b.WriteString(dropStmt + "\n")
+					preview.StatementCount++
+					preview.HasDestructive = true
+				} else {
+					b.WriteString("-- [REVIEW] Materialized view changed; DROP is commented out by default.\n")
+					b.WriteString("-- " + dropStmt + "\n")
+				}
+				b.WriteString(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
+				preview.StatementCount++
+				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Materialized view %s requires drop+recreate to apply definition changes.", item.Path))
+			} else {
+				// Indexes, sequences, types (PG) — emit safe review guidance + reference DDL.
+				b.WriteString("-- [REVIEW] Non-replaceable object modified. Verify ALTER or drop+recreate before running.\n")
+				dropStmt := buildDropStatement(cfg.Dialect, item)
+				if opts.IncludeDrops {
+					b.WriteString(dropStmt + "\n")
+					b.WriteString(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
+					preview.StatementCount += 2
+					preview.HasDestructive = true
+				} else {
+					b.WriteString("-- " + dropStmt + "\n")
+					b.WriteString(commentBlock(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false)) + "\n\n")
+				}
+				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Manual review recommended for modified %s: %s", item.Type, item.Path))
+			}
+		}
+	}
+
+	if useTx {
+		b.WriteString("COMMIT;\n")
+	}
+	preview.SQL = b.String()
+	return preview
+}
+
+func filterSelectedItems(items []DriftItem, paths []string) []DriftItem {
+	if len(paths) == 0 {
+		return items
+	}
+	want := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		want[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
+	}
+	out := make([]DriftItem, 0, len(paths))
+	for _, it := range items {
+		if _, ok := want[strings.ToLower(it.Path)]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func deployOrder(it DriftItem) int {
+	if it.Kind == DriftDeleted {
+		// Drop dependents first.
+		switch it.Type {
+		case ddl.TypeTrigger:
+			return 90
+		case ddl.TypeProcedure, ddl.TypeFunction, ddl.TypePackageBody, ddl.TypePackage:
+			return 91
+		case ddl.TypeView, ddl.TypeMaterializedView:
+			return 92
+		case ddl.TypeIndex:
+			return 93
+		case ddl.TypeTable:
+			return 94
+		case ddl.TypeSequence:
+			return 95
+		case ddl.TypeType:
+			return 96
+		default:
+			return 99
+		}
+	}
+	switch it.Type {
+	case ddl.TypeType:
+		return 10
+	case ddl.TypeSequence:
+		return 15
+	case ddl.TypeTable:
+		return 20
+	case ddl.TypeIndex:
+		return 30
+	case ddl.TypeView:
+		return 40
+	case ddl.TypeMaterializedView:
+		return 45
+	case ddl.TypePackage:
+		return 50
+	case ddl.TypeFunction:
+		return 55
+	case ddl.TypeProcedure:
+		return 60
+	case ddl.TypePackageBody:
+		return 65
+	case ddl.TypeTrigger:
+		return 70
+	default:
+		return 80
+	}
+}
+
+func isReplaceableType(t ddl.ObjectType) bool {
+	switch t {
+	case ddl.TypeView, ddl.TypeFunction, ddl.TypeProcedure, ddl.TypePackage, ddl.TypePackageBody, ddl.TypeTrigger:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPLSQLBlock(dialect string, t ddl.ObjectType) bool {
+	if dialect != config.DialectOracle {
+		return false
+	}
+	switch t {
+	case ddl.TypeFunction, ddl.TypeProcedure, ddl.TypePackage, ddl.TypePackageBody, ddl.TypeTrigger, ddl.TypeType:
+		return true
+	default:
+		return false
+	}
+}
+
+func formatDeployStatement(raw, dialect string, t ddl.ObjectType, ensureReplace bool) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if s == "" {
+		return "-- (empty SQL file)"
+	}
+	if ensureReplace && isReplaceableType(t) {
+		s = ensureCreateOrReplace(s)
+	}
+	if isPLSQLBlock(dialect, t) {
+		if !strings.HasSuffix(s, "/") {
+			s = strings.TrimRight(s, " \t\n") + "\n/"
+		}
+		return s
+	}
+	if !strings.HasSuffix(s, ";") {
+		s += ";"
+	}
+	return s
+}
+
+func ensureCreateOrReplace(sqlText string) string {
+	// Skip leading comments before checking CREATE prefix.
+	idx := 0
+	for idx < len(sqlText) {
+		rest := sqlText[idx:]
+		trimmed := strings.TrimLeft(rest, " \t\n")
+		idx += len(rest) - len(trimmed)
+		if strings.HasPrefix(trimmed, "--") {
+			nl := strings.IndexByte(trimmed, '\n')
+			if nl < 0 {
+				return sqlText
+			}
+			idx += nl + 1
+			continue
+		}
+		break
+	}
+	head := sqlText[:idx]
+	tail := sqlText[idx:]
+	if m := reCreateStart.FindStringSubmatchIndex(tail); m != nil {
+		// m[4]:m[5] is optional "OR REPLACE "
+		if m[4] == m[5] {
+			return head + tail[:m[3]] + "OR REPLACE " + tail[m[3]:]
+		}
+	}
+	return sqlText
+}
+
+func buildDropStatement(dialect string, item DriftItem) string {
+	fq := qualifyObject(item.Schema, item.Name)
+	var kw string
+	switch item.Type {
+	case ddl.TypeTable:
+		kw = "TABLE"
+	case ddl.TypeView:
+		kw = "VIEW"
+	case ddl.TypeMaterializedView:
+		kw = "MATERIALIZED VIEW"
+	case ddl.TypeIndex:
+		kw = "INDEX"
+	case ddl.TypeTrigger:
+		kw = "TRIGGER"
+	case ddl.TypeProcedure:
+		kw = "PROCEDURE"
+	case ddl.TypeFunction:
+		kw = "FUNCTION"
+	case ddl.TypePackage:
+		kw = "PACKAGE"
+	case ddl.TypePackageBody:
+		kw = "PACKAGE BODY"
+	case ddl.TypeSequence:
+		kw = "SEQUENCE"
+	case ddl.TypeType:
+		kw = "TYPE"
+	default:
+		kw = strings.ToUpper(string(item.Type))
+	}
+	if dialect == config.DialectPostgres {
+		if item.Type == ddl.TypeTrigger {
+			return fmt.Sprintf("-- DROP TRIGGER IF EXISTS %s ON <table_name>;", item.Name)
+		}
+		return fmt.Sprintf("DROP %s IF EXISTS %s;", kw, fq)
+	}
+	return fmt.Sprintf("DROP %s %s;", kw, fq)
+}
+
+func qualifyObject(schema, name string) string {
+	if schema == "" {
+		return name
+	}
+	return schema + "." + name
+}
+
+func commentBlock(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = "-- " + l
+	}
+	return strings.Join(lines, "\n")
+}
+
+// buildTableMigration performs a best-effort column-level diff against git HEAD.
+// Added columns emit safe ALTER TABLE ... ADD statements; modified/dropped columns
+// are flagged with [REVIEW] comments unless destructive drops are explicitly enabled.
+func buildTableMigration(
+	ctx context.Context,
+	repoPath string,
+	head HEADReader,
+	dialect string,
+	item DriftItem,
+	curSQL string,
+	includeDrops bool,
+) (sqlOut string, stmtCount int, warnings []string, hasDestructive bool) {
+	fq := qualifyObject(item.Schema, item.Name)
+	var prevSQL string
+	if head != nil {
+		if s, err := head.ShowFileAtHEAD(ctx, repoPath, item.Path); err == nil {
+			prevSQL = s
+		}
+	}
+	oldCols, oldOK := parseTableColumns(prevSQL)
+	newCols, newOK := parseTableColumns(curSQL)
+	if !oldOK || !newOK {
+		warnings = append(warnings, fmt.Sprintf("Could not auto-diff table %s against git HEAD; manual ALTER TABLE review required.", item.Path))
+		return "-- [REVIEW] Could not compute structural diff vs HEAD. Reference DDL:\n" +
+			commentBlock(formatDeployStatement(curSQL, dialect, item.Type, false)), 0, warnings, false
+	}
+
+	var b strings.Builder
+	var addedNames, droppedNames, changedNames []string
+	for _, nc := range newCols.order {
+		if _, exists := oldCols.defs[nc]; !exists {
+			addedNames = append(addedNames, nc)
+		} else if normalizeColDef(oldCols.defs[nc]) != normalizeColDef(newCols.defs[nc]) {
+			changedNames = append(changedNames, nc)
+		}
+	}
+	for _, oc := range oldCols.order {
+		if _, exists := newCols.defs[oc]; !exists {
+			droppedNames = append(droppedNames, oc)
+		}
+	}
+
+	if len(addedNames) == 0 && len(droppedNames) == 0 && len(changedNames) == 0 {
+		warnings = append(warnings, fmt.Sprintf("Table %s changed outside column definitions (constraints/comments/options). Review manually.", item.Path))
+		return "-- [REVIEW] Change detected outside column list (constraints, comments, or table options).\n" +
+			commentBlock(formatDeployStatement(curSQL, dialect, item.Type, false)), 0, warnings, false
+	}
+
+	for _, name := range addedNames {
+		def := newCols.defs[name]
+		if dialect == config.DialectOracle {
+			b.WriteString(fmt.Sprintf("ALTER TABLE %s ADD (%s);\n", fq, def))
+		} else {
+			b.WriteString(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;\n", fq, def))
+		}
+		stmtCount++
+	}
+	for _, name := range changedNames {
+		b.WriteString(fmt.Sprintf("-- [REVIEW] Column %s changed:\n", newCols.orig[name]))
+		b.WriteString(fmt.Sprintf("--   Before: %s\n", oldCols.defs[name]))
+		b.WriteString(fmt.Sprintf("--   After : %s\n", newCols.defs[name]))
+		if dialect == config.DialectOracle {
+			b.WriteString(fmt.Sprintf("-- ALTER TABLE %s MODIFY (%s);\n", fq, newCols.defs[name]))
+		} else {
+			b.WriteString(fmt.Sprintf("-- ALTER TABLE %s ALTER COLUMN %s TYPE <new_type>;\n", fq, newCols.orig[name]))
+		}
+		warnings = append(warnings, fmt.Sprintf("Column %s.%s definition changed; verify data compatibility before running.", fq, newCols.orig[name]))
+	}
+	for _, name := range droppedNames {
+		stmt := fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s;", fq, oldCols.orig[name])
+		if includeDrops {
+			b.WriteString(stmt + "\n")
+			stmtCount++
+			hasDestructive = true
+		} else {
+			b.WriteString("-- [SAFETY] Dropped column commented out by default:\n")
+			b.WriteString("-- " + stmt + "\n")
+			warnings = append(warnings, fmt.Sprintf("Commented DROP COLUMN %s.%s (enable 'Include destructive DROP' to uncomment).", fq, oldCols.orig[name]))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), stmtCount, warnings, hasDestructive
+}
+
+type parsedColumns struct {
+	order []string
+	orig  map[string]string
+	defs  map[string]string
+}
+
+func parseTableColumns(sqlText string) (parsedColumns, bool) {
+	res := parsedColumns{
+		orig: map[string]string{},
+		defs: map[string]string{},
+	}
+	if strings.TrimSpace(sqlText) == "" {
+		return res, false
+	}
+	cleaned := reCommentLine.ReplaceAllString(sqlText, "")
+	m := reTableBody.FindStringSubmatch(cleaned)
+	if len(m) < 2 {
+		return res, false
+	}
+	entries := splitTopLevelComma(m[1])
+	if len(entries) == 0 {
+		return res, false
+	}
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		upper := strings.ToUpper(entry)
+		if strings.HasPrefix(upper, "CONSTRAINT ") ||
+			strings.HasPrefix(upper, "PRIMARY KEY") ||
+			strings.HasPrefix(upper, "FOREIGN KEY") ||
+			strings.HasPrefix(upper, "UNIQUE ") ||
+			strings.HasPrefix(upper, "UNIQUE(") ||
+			strings.HasPrefix(upper, "CHECK ") ||
+			strings.HasPrefix(upper, "CHECK(") {
+			continue
+		}
+		fields := strings.Fields(entry)
+		if len(fields) < 2 {
+			continue
+		}
+		colName := strings.Trim(fields[0], `"`)
+		key := strings.ToLower(colName)
+		res.order = append(res.order, key)
+		res.orig[key] = fields[0]
+		res.defs[key] = strings.Join(fields, " ")
+	}
+	return res, len(res.order) > 0
+}
+
+func splitTopLevelComma(s string) []string {
+	var out []string
+	var cur strings.Builder
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if c == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			if c == '(' {
+				depth++
+			} else if c == ')' && depth > 0 {
+				depth--
+			} else if c == ',' && depth == 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+				continue
+			}
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func normalizeColDef(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}

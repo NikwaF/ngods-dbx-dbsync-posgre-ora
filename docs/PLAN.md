@@ -11,7 +11,7 @@ Plugin resmi **DBX** (`https://dbxio.com` / `t8y2/dbx`) untuk sinkronisasi objek
 | **Platform** | DBX Desktop (`>=0.6.0`, teruji di `0.6.83-beta.20261216.1`), Host API `^1.4`, paket `.dbxp` |
 | **Plugin ID & Nama** | `io.ngods.dbsync` — **DB Git Sync** |
 | **Database Engine** | **PostgreSQL** (teruji enterprise ~29.637 objek) & **Oracle Database 11g+** (teruji enterprise ~16.756 objek) |
-| **Arah Sync** | **1-Way (DB → Local Git)** pada MVP; arsitektur siap diperluas ke **2-Way (Git → DB Apply/Deploy)** di Fase 4 |
+| **Arah Sync** | **2-Way**: 1) **DB → Local Git** (realtime & full delta sync) · 2) **Local Git → DB Deploy** (drift detection, safe migration SQL generator, column-level table diff vs `git HEAD`, export `migrations/*.sql`, verify/re-sync via read-only Host API) |
 | **Pemicu Sync** | Event-driven realtime (`host.observe:queries` → `host/observation` + debouncer 400ms), tombol **Sync Now**, dan polling background opsional (default off) |
 | **Cakupan Objek** | `tables`, `views`, `materialized_views`, `indexes`, `triggers`, `procedures`, `functions`, `packages`, `package_bodies`, `sequences`, `types` |
 | **Struktur Folder** | Single-DB: `<schema>/<type>/<name>.sql` · Multi-DB (PG): `<database>/<schema>/<type>/<name>.sql` · Overload PG: `<name>__<sig>.sql` · Opsional prefix `baseDir` |
@@ -20,7 +20,7 @@ Plugin resmi **DBX** (`https://dbxio.com` / `t8y2/dbx`) untuk sinkronisasi objek
 | **Filter Scope (4-Level)** | 1) Koneksi opt-in · 2) `databases` whitelist (PG) · 3) `databaseSchemas` per-DB / `schemas` include-exclude + default system schemas · 4) `objects.types` & `include/excludePatterns` |
 | **Git Flow & Auth** | System `git` CLI (mewarisi SSH key, Git Credential Manager, `~/.gitconfig`), `init` / `clone` / existing repo, staging selektif, lazy diff, commit & push, branch switcher + Fetch/Pull, **Branch-Env Guard** |
 | **Commit Message** | Rule-based Conventional Commits otomatis + tombol opsional **AI Summarize** via `host.ai` |
-| **Akses DB & Kredensial** | Utamakan **DBX Host API (`host.data:read`)** tanpa password mentah; helper native OS Keyring (`advapi32.dll` Windows Credential Manager) siap untuk fallback direct driver (`pgx`/`go-ora`) |
+| **Akses DB & Kredensial** | Utamakan **DBX Host API (`host.data:read`)** tanpa password mentah; helper native OS Keyring cross-platform (`advapi32.dll` Windows, `security -i` macOS Keychain, `secret-tool` Linux libsecret) sudah siap untuk Direct Driver Fallback (lihat bagian Roadmap/Deferred) |
 | **Split Config** | Shared team config di `.dbsync.json` (committed ke Git) + mapping lokal & state cache di `DBX_PLUGIN_DATA_DIR` (tidak pernah di-commit) |
 | **Tech Stack** | **Go Sidecar** (`dbx-plugin-sdk` Go, stdlib minimal deps) + **Svelte 5 / TypeScript / Vite** |
 | **Performa & Pencarian** | Streaming chunk `<=180 KB`, auto-pagination `LIMIT 5000 OFFSET`, 8-worker parallel disk write, in-memory state cache, capped UI changes list (`250`), dan **Fuzzy Finder (`Ctrl+K`/`Ctrl+P`)** in-memory (<20ms @ 10k objek) + parallel SQL text search |
@@ -44,6 +44,7 @@ DBX Desktop (Host)
     ├── api.ts                  → Orchestrator queryData, pagination, byte-chunk streaming
     ├── FuzzyFinder.svelte      → Ctrl+K/Ctrl+P object fuzzy index + parallel SQL content search
     ├── DiffViewer.svelte       → Lazy-loaded unified SQL diff & file preview
+    ├── DeployModal.svelte      → Fase 4 Git → DB drift detection, SQL migration preview, Branch-Env Guard & export
     ├── SettingsModal.svelte    → Workspace & .dbsync.json editor + per-DB schema discovery
     └── ConfirmDialog.svelte    → Dialog in-page (pengganti window.confirm/alert yang diblok sandbox)
 ```
@@ -79,8 +80,11 @@ DBX Desktop (Host)
 | `dbsync/apply/snapshot` | Parse, normalisasi, hash SHA-256, stamp fingerprint dari `fpBuf`, tulis paralel file berubah saja |
 | `dbsync/fuzzy/search` / `content` | Fuzzy search in-memory multi-token + parallel scan isi `.sql` |
 | `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + `Branch-Env Guard` + timeout repo besar (`120s`–`180s`) |
+| `dbsync/deploy/drift` | Deteksi drift arah balik (lokal Git vs state DB) paralel 8-worker: `modified`, `added`, `deleted` |
+| `dbsync/deploy/preview` | Generate script migrasi SQL terurut dependensi (`CREATE OR REPLACE`, diff kolom `ALTER TABLE` vs `git HEAD`, terminator `/` Oracle, `BEGIN/COMMIT` PG, safe commented `DROP` default, Branch-Env Guard) |
+| `dbsync/deploy/export` | Simpan script migrasi ke `<repo>/migrations/<YYYYMMDD_HHMMSS>_<slug>.sql` secara atomik |
 | `dbsync/file/read` | Baca file `.sql` relatif yang aman (cap 512 KiB) untuk preview Fuzzy Finder |
-| `dbsync/creds/set` / `status` / `delete` | OS Keyring Windows (`advapi32.dll`), tidak pernah mengembalikan secret |
+| `dbsync/creds/set` / `status` / `delete` | OS Keyring cross-platform (Windows `advapi32.dll`, macOS Keychain `security -i`, Linux `secret-tool` stdin), tidak pernah mengembalikan secret |
 | `host/observation` / `host/observation_gap` | Notifikasi dari DBX host; deteksi DDL async via debouncer 400ms |
 
 ---
@@ -139,13 +143,23 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.15`)
+### Selesai (`v0.1.0` → `v0.1.16`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
 - [x] **Fase 3 (Windows lokal — PostgreSQL & Oracle 11g):**
   - **PostgreSQL enterprise** (`mcgdata` + `oti` = **29.637 objek**): per-type MD5 delta fingerprinting (`pg_types` `4.499ms -> 114ms`), dual-listener `● Live` realtime auto-sync, commit & push ke Gitea.
   - **Oracle 11g enterprise** (`MCGDATA` = **16.756 objek**): `ALL_USERS` tanpa `ORACLE_MAINTAINED`, `ROWNUM` pagination, direct `ALL_*` queries tanpa `DBMS_METADATA` (`ORA-31603`), `SYS_C%` & mview container filter di `ora_fingerprints`, realtime auto-sync **`65 ms`**, commit & push ke Gitea.
+- [x] **Fase 4 — 2-Way Drift Detection & Deploy Preview (`v0.1.16`):**
+  - Package Go baru `backend/internal/deploy` (`drift.go`, `preview.go`, `deploy_test.go`) + helper `git.Service.ShowFileAtHEAD`.
+  - RPC `dbsync/deploy/drift`, `dbsync/deploy/preview`, `dbsync/deploy/export`.
+  - UI `src/lib/DeployModal.svelte` + tombol **`↑ Deploy`** di header bar: deteksi `modified`/`added`/`deleted`, filter & seleksi per-objek, toggle `Include destructive DROP` (default OFF), toggle `BEGIN; … COMMIT;` (PG), Branch-Env Guard banner, Copy SQL, Export `migrations/*.sql`, dan **Verify / Re-sync DB**.
+  - **Catatan Arsitektur Penting:** DBX Host API (`host.data:read`) bersifat **strictly read-only** (tidak ada `host.data:write` / `executeSql` pada `host_api ^1.4`). Oleh karena itu eksekusi DDL dilakukan aman oleh user di **DBX SQL Editor**, dan `● Live` watcher otomatis merekonsiliasi kembali ke Git.
+- [x] **Distribusi Cross-Platform & `dbx-store` (`v0.1.16`):**
+  - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
+  - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
+  - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.16`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -158,11 +172,35 @@ DBX Desktop (Host)
   - `v0.1.13`: Filter `SYS_C%%` & container table `ALL_MVIEWS` pada `ora_fingerprints`, log `"Queued DDL while sync is running"`.
   - `v0.1.14`: Normalisasi `obs.Database` Oracle ke `ws.DefaultDatabase` (cegah duplikat key `mcgpri` vs `mcgdata`).
   - `v0.1.15`: **Virtual scrolling** penuh di `CHANGES`/`STAGED` (`App.svelte`) & `FuzzyFinder.svelte`, spinner + `gitBusyLabel` progress bar untuk operasi Git repo besar, pembersihan duplikat lokal & stale `mcgpri.*`, update dokumentasi & `git init` source plugin.
+  - `v0.1.16`: **Fase 4 Deploy Drift & Preview** (`internal/deploy`, `DeployModal.svelte`), **cross-platform OS keyring** (macOS/Linux/Windows), **CI matrix & `dbx-store` metadata**.
 
-### Roadmap Berikutnya
-1. **Direct Driver Fallback (Opsional):**
-   - Tambah `pgx/v5` & pure-Go `go-ora/v2` di Go sidecar (memakai `internal/creds` OS Keyring) untuk background polling saat tab plugin tertutup.
-2. **Fase 4 — 2-Way Sync (Local Git → DB Deploy):**
-   - Deteksi drift arah balik (file lokal berbeda dari DB), preview SQL migration/alter/create-or-replace, konfirmasi in-page + eksekusi aman ke DB target.
-3. **Distribusi Cross-Platform & `dbx-store`:**
-   - Build matrix Windows/macOS/Linux (`.github/workflows/plugin-release.yml`), Ed25519 signing, dan metadata `.dbx-store.json` lengkap (termasuk macOS/Linux keyring di `keyring_other.go`).
+### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
+> **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
+
+**Tujuan:** Mengaktifkan **background polling saat tab plugin DB Git Sync tertutup** (atau opsional direct SQL execution di luar batasan `host.data:read` DBX Host API) tanpa menyimpan password plaintext di disk.
+
+**Rencana Implementasi saat Diaktifkan:**
+1. **Dependency (Go):**
+   - PostgreSQL: `github.com/jackc/pgx/v5`
+   - Oracle 11g+: `github.com/sijms/go-ora/v2` (pure Go, tanpa CGO / Oracle Instant Client!)
+2. **Abstraksi Driver (`backend/internal/sync/driver.go`):**
+   - Reuse kontrak `QueryStep` & `QueryResult` yang sudah ada di `adapter.go`.
+   - Interface `QueryExecutor` (`ExecReadOnly(ctx, step) (QueryResult, error)`), diimplementasikan untuk `pgx` dan `go-ora`.
+   - Gunakan kembali seluruh `PostgresPlanner` & `OraclePlanner` (0 duplikasi SQL catalog!).
+3. **Kredensial Aman (`backend/internal/creds` — SUDAH SIAP Cross-Platform):**
+   - Windows: Credential Manager (`advapi32.dll` `CredWriteW`/`CredReadW`/`CredDeleteW`)
+   - macOS: Keychain (`security -i`, secret via stdin)
+   - Linux: Secret Service (`secret-tool`, secret via stdin)
+   - DSN hanya disimpan di OS keyring dengan key `io.ngods.dbsync/<workspaceId>`, tidak pernah dikembalikan ke UI atau di-commit ke Git.
+4. **Konfigurasi Workspace (`useDirectConn` — field sudah ada di `WorkspaceMapping`):**
+   - Default tetap `false` (pakai DBX Host API `host.data:read`).
+   - UI `SettingsModal` dapat menambah form opt-in DSN + tombol Test Connection ketika fitur ini diaktifkan.
+5. **Trade-off yang Perlu Dipertimbangkan:**
+   - Menambah ukuran binary sidecar (estimasi +4–8 MB per target OS).
+   - Menambah tanggung jawab keamanan (plugin mengelola koneksi jaringan & TLS sendiri, di luar izin consent Host API DBX).
+   - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
+
+### Roadmap Berikutnya (Opsional)
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.16` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
+3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

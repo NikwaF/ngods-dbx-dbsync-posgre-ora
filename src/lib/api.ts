@@ -140,6 +140,39 @@ export interface PendingDDLEvent {
   };
 }
 
+export interface DriftItem {
+  key: string;
+  path: string;
+  database?: string;
+  schema: string;
+  type: string;
+  name: string;
+  kind: "added" | "modified" | "deleted";
+  expectedHash?: string;
+  localHash?: string;
+  reason?: string;
+}
+
+export interface DriftReport {
+  workspaceId: string;
+  totalTracked: number;
+  addedCount: number;
+  modifiedCount: number;
+  deletedCount: number;
+  items: DriftItem[];
+  durationMs: number;
+}
+
+export interface DeployPreview {
+  dialect: "postgres" | "oracle";
+  sql: string;
+  statementCount: number;
+  warnings: string[];
+  filesIncluded: string[];
+  hasDestructive: boolean;
+  generatedAt: string;
+}
+
 export const ALL_OBJECT_TYPES = [
   "tables",
   "views",

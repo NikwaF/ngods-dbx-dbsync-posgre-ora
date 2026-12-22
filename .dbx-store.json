@@ -1,13 +1,26 @@
 {
   "name": "DB Git Sync",
-  "description": "Sync PostgreSQL and Oracle database schema objects to a local Git repository with guided staging, diff, commit, push, and fuzzy search.",
+  "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "Initial release.",
+  "releaseNotes": "v0.1.16: Added Phase 4 2-Way Drift Detection & Deploy Preview (Git -> DB migration SQL generator with column-level table diffs, Oracle PL/SQL '/' terminators, Branch-Env Guard, safe commented DROP default, and migrations/ export), cross-platform OS keyring support (Windows, macOS Keychain, Linux libsecret), and cross-platform CI build matrix.",
+  "tags": [
+    "git",
+    "schema",
+    "ddl",
+    "postgres",
+    "oracle",
+    "migration",
+    "source-control"
+  ],
   "localizations": {
+    "id-ID": {
+      "name": "DB Git Sync",
+      "description": "Sinkronisasi objek skema PostgreSQL dan Oracle 11g+ ke repositori Git lokal dengan deteksi DDL realtime, staging & diff ala VS Code, preview migrasi 2-arah (Git → DB), Branch-Env Guard, dan Fuzzy Finder instan."
+    },
     "zh-CN": {
       "name": "DB Git Sync",
-      "description": "Sync PostgreSQL and Oracle database schema objects to a local Git repository with guided staging, diff, commit, push, and fuzzy search."
+      "description": "将 PostgreSQL 和 Oracle 11g+ 数据库架构对象同步到本地 Git 仓库，支持实时 DDL 检测、可视化暂存与差异对比、双向漂移部署脚本预览（Git → DB）、分支环境守卫和即时模糊搜索。"
     }
   }
 }

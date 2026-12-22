@@ -4,18 +4,17 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.15`)
+## 1. Status Saat Ini (`v0.1.16`)
 
-- **Workspace:** `D:\ngods\dbsync-dbx` *(di-`git init` pada sesi ini; branch `main`/`master`)*
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.15-windows-x64.dbxp` (unsigned review candidate)
-- **Status uji nyata:**
+- **Workspace:** `D:\ngods\dbsync-dbx`
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.16-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.16`:**
+  - **Fase 4 — 2-Way Drift Detection & Deploy Preview (`backend/internal/deploy`, `src/lib/DeployModal.svelte`):** deteksi drift lokal Git → DB (`modified`/`added`/`deleted`), `CREATE OR REPLACE` otomatis, column-level `ALTER TABLE` diff vs `git HEAD`, terminator `/` Oracle PL/SQL, safe commented `DROP` default, Branch-Env Guard, Export `migrations/*.sql`, dan Verify/Re-sync DB (jujur terhadap batasan `host.data:read` read-only).
+  - **Cross-Platform OS Keyring (`backend/internal/creds`):** Windows (`advapi32.dll`), macOS Keychain (`security -i` stdin), Linux Secret Service (`secret-tool` stdin), fallback `keyring_other.go` + `keyring_test.go`.
+  - **CI & `dbx-store` Metadata:** `.github/workflows/ci.yml` (test matrix + cross-compile 4 target OS/arch) & `.dbx-store.json` lengkap (`releaseNotes`, `tags`, `id-ID`, `zh-CN`).
+- **Status uji nyata (diwarisi dari `v0.1.15`):**
   - **PostgreSQL enterprise (`mcgdata` + `oti`, 29.637 objek):** PASS — server-side per-type MD5 delta fingerprinting, `pg_types` `4.499ms -> 114ms`, `● Live` realtime auto-sync, compact state JSON, commit & push ke Gitea.
   - **Oracle 11g enterprise (`MCGDATA`, 16.756 objek):** PASS — `ALL_USERS` tanpa `ORACLE_MAINTAINED`, `ROWNUM` pagination, query `ALL_*` langsung tanpa `DBMS_METADATA.GET_DDL` (`ORA-31603`), `SYS_C%` & container table mview difilter di `ora_fingerprints`, realtime auto-sync **`65 ms`**, commit & push ke Gitea.
-- **Unit Test & Check terakhir (`v0.1.15`):**
-  - `go test ./...`: **6/6 package PASS** (`config`, `ddl`, `fuzzy`, `git`, `state`, `sync`)
-  - `npm run check` (`svelte-check`): **0 errors, 0 warnings**
-  - `npm run build` (`vite build`): **PASS** (`ui/`)
-  - `dbx-plugin package .`: **PASS**
 
 ---
 
@@ -89,9 +88,9 @@ npx -y @dbx-app/plugin-cli package .
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Fase 4 — 2-Way Sync (Local Git → DB Deploy):**
-   - Deteksi drift arah balik (file lokal berbeda dari DB), preview SQL migration/create-or-replace, konfirmasi in-page, dan eksekusi aman ke DB target.
-2. **Direct Driver Fallback (Opsional):**
-   - `pgx/v5` & pure-Go `go-ora/v2` memakai `internal/creds` (Windows Credential Manager) untuk background polling saat tab DB Git Sync tertutup.
-3. **Distribusi Cross-Platform & `dbx-store`:**
-   - Build matrix Windows/macOS/Linux (`.github/workflows/plugin-release.yml`), Ed25519 signing, macOS/Linux keyring di `keyring_other.go`, dan metadata `.dbx-store.json`.
+1. **Uji Nyata Fase 4 (`↑ Deploy`) di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.16-windows-x64.dbxp`, coba edit 1 file view/procedure/table lokal → buka tombol **`↑ Deploy`** → verifikasi diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
+2. **Publikasi ke `t8y2/dbx-store`:**
+   - Push repo ke GitHub, buat GitHub Release tag `v0.1.16` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+3. **Direct Driver Fallback (Ditunda / Deferred):**
+   - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

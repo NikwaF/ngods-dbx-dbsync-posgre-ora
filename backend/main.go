@@ -14,6 +14,7 @@ import (
 	"github.com/ngods/dbsync-dbx/internal/config"
 	"github.com/ngods/dbsync-dbx/internal/creds"
 	"github.com/ngods/dbsync-dbx/internal/ddl"
+	"github.com/ngods/dbsync-dbx/internal/deploy"
 	"github.com/ngods/dbsync-dbx/internal/fuzzy"
 	gitpkg "github.com/ngods/dbsync-dbx/internal/git"
 	"github.com/ngods/dbsync-dbx/internal/state"
@@ -23,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.15"
+	pluginVersion = "0.1.16"
 )
 
 type plugin struct {
@@ -1017,6 +1018,110 @@ func (p *plugin) Handle(
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
 		return map[string]any{"ok": true, "remotes": remotes}, nil
+
+	// --- Phase 4: 2-Way Drift Detection & Deploy Preview (Git -> DB) ---
+	case "dbsync/deploy/drift":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		ws, cfg, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		st, err := p.store.LoadState(ws.ID)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		report, err := deploy.DetectDrift(ws, cfg, st)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		branch := ""
+		var guard map[string]any
+		if gitSt, gerr := p.git.Status(context.Background(), ws.RepoPath); gerr == nil && gitSt.IsRepo {
+			branch = gitSt.Branch
+			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, gitSt.Branch)
+			guard = map[string]any{
+				"blocked":  blocked,
+				"warnOnly": warnOnly,
+				"pattern":  pat,
+				"env":      ws.Environment,
+				"branch":   gitSt.Branch,
+			}
+		}
+		return map[string]any{
+			"report":      report,
+			"branch":      branch,
+			"branchGuard": guard,
+		}, nil
+
+	case "dbsync/deploy/preview":
+		var req struct {
+			WorkspaceID     string   `json:"workspaceId"`
+			Paths           []string `json:"paths"`
+			IncludeDrops    bool     `json:"includeDrops"`
+			WrapTransaction bool     `json:"wrapTransaction"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		ws, cfg, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		st, err := p.store.LoadState(ws.ID)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		report, err := deploy.DetectDrift(ws, cfg, st)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		branch := ""
+		var guard map[string]any
+		if gitSt, gerr := p.git.Status(context.Background(), ws.RepoPath); gerr == nil && gitSt.IsRepo {
+			branch = gitSt.Branch
+			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, gitSt.Branch)
+			guard = map[string]any{
+				"blocked":  blocked,
+				"warnOnly": warnOnly,
+				"pattern":  pat,
+				"env":      ws.Environment,
+				"branch":   gitSt.Branch,
+			}
+		}
+		preview := deploy.BuildDeployPreview(context.Background(), ws, cfg, p.git, report.Items, deploy.PreviewOptions{
+			Paths:           req.Paths,
+			IncludeDrops:    req.IncludeDrops,
+			WrapTransaction: req.WrapTransaction,
+			Branch:          branch,
+		})
+		return map[string]any{
+			"preview":     preview,
+			"branchGuard": guard,
+		}, nil
+
+	case "dbsync/deploy/export":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+			Slug        string `json:"slug"`
+			SQL         string `json:"sql"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" || strings.TrimSpace(req.SQL) == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId and sql are required")
+		}
+		ws, _, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		relPath, absPath, err := deploy.ExportMigrationFile(ws.RepoPath, req.Slug, req.SQL)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		return map[string]any{"ok": true, "relativePath": relPath, "absPath": absPath}, nil
 
 	// --- Safe local SQL file read (for Fuzzy Finder preview) ---
 	case "dbsync/file/read":
