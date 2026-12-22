@@ -1,0 +1,114 @@
+{
+  "$schema": "https://raw.githubusercontent.com/t8y2/dbx/main/plugins/manifest.schema.json",
+  "manifest_version": 1,
+  "id": "io.ngods.dbsync",
+  "name": "DB Git Sync",
+  "version": "0.1.15",
+  "publisher": "ngods",
+  "description": "Sync PostgreSQL and Oracle database schema objects (tables, views, procedures, functions, packages, indexes, triggers, sequences, types) to a local Git repository with guided staging, diff, commit, push, and fuzzy search.",
+  "icon": "assets/plugin.svg",
+  "permissions": [
+    "host.events",
+    "host.workbench",
+    "host.connections:read",
+    "host.data:read",
+    "host.schema:read",
+    "host.storage",
+    "host.observe:queries",
+    "host.ai"
+  ],
+  "engines": {
+    "dbx": ">=0.6.0",
+    "host_api": "^1.4"
+  },
+  "entrypoints": {
+    "backend": {
+      "transport": "stdio-jsonl",
+      "executable": "bin/dbx-plugin-dbsync-dbx"
+    },
+    "ui": {
+      "root": "ui",
+      "entry": "ui/index.html"
+    }
+  },
+  "contributions": [
+    {
+      "type": "workbench",
+      "id": "io.ngods.dbsync.workbench",
+      "label": "DB Git Sync",
+      "description": "Sync PostgreSQL and Oracle schema DDL to Git with staging, diff viewer, commit/push, and fuzzy finder.",
+      "icon": "assets/plugin.svg",
+      "ai": {
+        "recommendations": [
+          {
+            "id": "summarize-changes",
+            "label": "Summarize schema changes",
+            "prompt": "Summarize the staged or modified database DDL changes in Conventional Commit format and highlight any breaking changes.",
+            "order": 10
+          }
+        ]
+      }
+    },
+    {
+      "type": "command",
+      "id": "io.ngods.dbsync.open",
+      "label": "Open DB Git Sync",
+      "description": "Open the DB Git Sync workbench tab.",
+      "icon": "assets/plugin.svg",
+      "action": {
+        "type": "open-workbench",
+        "workbench": "io.ngods.dbsync.workbench",
+        "presentation": "tab"
+      }
+    },
+    {
+      "type": "menus",
+      "id": "io.ngods.dbsync.menus",
+      "items": [
+        {
+          "location": "commandPalette",
+          "command": "io.ngods.dbsync.open",
+          "group": "navigation",
+          "order": 200
+        },
+        {
+          "location": "appSidebar",
+          "command": "io.ngods.dbsync.open",
+          "group": "navigation",
+          "order": 200,
+          "default_visible": true
+        }
+      ]
+    },
+    {
+      "type": "context-menu",
+      "id": "io.ngods.dbsync.connection-open",
+      "label": "Open in DB Git Sync",
+      "menu": "connection",
+      "action": {
+        "type": "open-workbench",
+        "workbench": "io.ngods.dbsync.workbench"
+      }
+    },
+    {
+      "type": "context-menu",
+      "id": "io.ngods.dbsync.table-inspect",
+      "label": "Inspect in DB Git Sync",
+      "menu": "table",
+      "action": {
+        "type": "open-workbench",
+        "workbench": "io.ngods.dbsync.workbench"
+      }
+    },
+    {
+      "type": "context-menu",
+      "id": "io.ngods.dbsync.routine-inspect",
+      "label": "Inspect in DB Git Sync",
+      "menu": "routine",
+      "action": {
+        "type": "open-workbench",
+        "workbench": "io.ngods.dbsync.workbench"
+      }
+    }
+  ]
+}

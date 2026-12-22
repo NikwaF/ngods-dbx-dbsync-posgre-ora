@@ -1,0 +1,9 @@
+dist/
+.dbx-dev/
+node_modules/
+ui/
+*.dbxp
+*.artifact.json
+*.key
+.DS_Store
+Thumbs.db

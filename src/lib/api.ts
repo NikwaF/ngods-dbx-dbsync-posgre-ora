@@ -1,0 +1,942 @@
+import type { DbxAiModel, DbxConnectionSummary } from "./dbx";
+
+export interface TeamConfig {
+  version: number;
+  dialect: "postgres" | "oracle";
+  baseDir?: string;
+  databases?: string[];
+  databaseSchemas?: Record<string, string[]>;
+  schemas: {
+    include?: string[];
+    exclude?: string[];
+  };
+  objects: {
+    types?: string[];
+    includePatterns?: string[];
+    excludePatterns?: string[];
+    includeImplicitIndexes?: boolean;
+  };
+  normalization: {
+    stripTablespace: boolean;
+    stripStorage: boolean;
+    stripOwner: boolean;
+    lineEnding: "lf" | "crlf";
+  };
+  branchGuards?: Record<string, { blockedBranches?: string[]; warnOnly?: boolean }>;
+}
+
+export interface WorkspaceMapping {
+  id: string;
+  name: string;
+  connectionId: string;
+  dialect: "postgres" | "oracle";
+  repoPath: string;
+  environment: string;
+  defaultDatabase?: string;
+  pollingEnabled: boolean;
+  pollingSeconds: number;
+  useDirectConn: boolean;
+}
+
+export interface QueryStep {
+  id: string;
+  purpose: string;
+  sql: string;
+  database?: string;
+  schema?: string;
+  maxRows?: number;
+}
+
+export interface QueryResultPayload {
+  stepId: string;
+  columns: string[];
+  rows: unknown[][];
+  truncated?: boolean;
+  error?: string;
+}
+
+export interface SyncReport {
+  workspaceId: string;
+  added: string[];
+  updated: string[];
+  deleted: string[];
+  unchanged: number;
+  skippedDelete?: boolean;
+  durationMs: number;
+}
+
+export interface FileChange {
+  path: string;
+  origPath?: string;
+  status: string;
+  staged: boolean;
+  untracked?: boolean;
+}
+
+export interface RepoStatus {
+  isRepo: boolean;
+  branch: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  staged: FileChange[];
+  unstaged: FileChange[];
+  hasRemote: boolean;
+}
+
+export interface BranchGuardState {
+  blocked: boolean;
+  warnOnly: boolean;
+  pattern: string;
+  env: string;
+  branch: string;
+}
+
+export interface GitStatusResponse {
+  status: RepoStatus;
+  branchGuard?: BranchGuardState;
+  suggestedCommit?: string;
+}
+
+export interface BranchInfo {
+  current: string;
+  local: string[];
+  remote: string[];
+}
+
+export interface RemoteInfo {
+  name: string;
+  fetchUrl: string;
+  pushUrl?: string;
+}
+
+export interface FuzzyMatch {
+  item: {
+    key: string;
+    path: string;
+    schema: string;
+    type: string;
+    name: string;
+    database?: string;
+  };
+  score: number;
+  positions?: number[];
+}
+
+export interface ContentHit {
+  path: string;
+  lineNumber: number;
+  line: string;
+}
+
+export interface PendingDDLEvent {
+  database?: string;
+  parsed: {
+    action: string;
+    type?: string;
+    schema?: string;
+    name?: string;
+    needsSchemaReconcile: boolean;
+  };
+}
+
+export const ALL_OBJECT_TYPES = [
+  "tables",
+  "views",
+  "materialized_views",
+  "indexes",
+  "triggers",
+  "procedures",
+  "functions",
+  "packages",
+  "package_bodies",
+  "sequences",
+  "types",
+] as const;
+
+export function invoke<T = unknown>(
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs = 30000,
+): Promise<T> {
+  return window.dbxPlugin.invoke<T>(method, params, { timeoutMs });
+}
+
+export async function listConnections(): Promise<DbxConnectionSummary[]> {
+  const api = window.dbxPlugin;
+  if (!api?.capabilities?.connectionsApi) return [];
+  if (api.connections?.list) return api.connections.list();
+  if (api.getConnections) return api.getConnections();
+  return [];
+}
+
+export function normalizeDialect(raw?: string): "postgres" | "oracle" {
+  const d = (raw || "").toLowerCase();
+  if (d.includes("ora")) return "oracle";
+  return "postgres";
+}
+
+export interface SyncLogEntry {
+  id: number;
+  ts: string;
+  level: "info" | "step" | "ok" | "warn" | "err";
+  scope: string;
+  message: string;
+  elapsedMs?: number;
+}
+
+export interface SyncRunOptions {
+  onProgress?: (msg: string) => void;
+  onLog?: (entry: Omit<SyncLogEntry, "id" | "ts">) => void;
+  isCancelled?: () => boolean;
+}
+
+async function runQueryStep(
+  connectionId: string,
+  step: QueryStep,
+  timeoutMs = 60000,
+): Promise<{ payload: QueryResultPayload; elapsedMs: number }> {
+  const api = window.dbxPlugin;
+  if (!api?.capabilities?.dataApi || !api.queryData) {
+    throw new Error("DBX Host API host.data:read is unavailable on this host.");
+  }
+  const t0 = performance.now();
+  const res = await api.queryData({
+    connectionId,
+    database: step.database || undefined,
+    schema: step.schema || undefined,
+    sql: step.sql,
+    maxRows: step.maxRows || 5000,
+    timeoutMs,
+  });
+  const elapsedMs = Math.round(res.elapsedMs || performance.now() - t0);
+  return {
+    payload: {
+      stepId: step.id,
+      columns: res.columns.map((c) => c.name),
+      rows: res.rows,
+      truncated: res.truncated,
+    },
+    elapsedMs,
+  };
+}
+
+/**
+ * Discovers available databases (PostgreSQL) and schemas for the settings checklist.
+ */
+export async function discoverDatabaseScope(
+  ws: WorkspaceMapping,
+  database?: string,
+): Promise<{ databases: string[]; schemas: string[] }> {
+  const plan = await invoke<{ steps: QueryStep[] }>("dbsync/plan/discovery", {
+    workspaceId: ws.id,
+    database: database || ws.defaultDatabase || "",
+  });
+  const databases: string[] = [];
+  const schemas: string[] = [];
+  for (const step of plan.steps) {
+    const { payload: res } = await runQueryStep(ws.connectionId, step);
+    const values = res.rows.map((r) => String(r[0] ?? "")).filter(Boolean);
+    if (step.purpose === "databases") {
+      databases.push(...values);
+    } else if (step.purpose === "schemas") {
+      schemas.push(...values);
+    }
+  }
+  return { databases, schemas };
+}
+
+/**
+ * Discovers schemas for one or more selected databases independently (PostgreSQL multi-DB safe).
+ */
+export async function discoverSchemasForDatabases(
+  ws: WorkspaceMapping,
+  databases: string[],
+): Promise<{ schemasByDb: Record<string, string[]>; errorsByDb: Record<string, string> }> {
+  const schemasByDb: Record<string, string[]> = {};
+  const errorsByDb: Record<string, string> = {};
+  for (const db of databases) {
+    try {
+      const plan = await invoke<{ steps: QueryStep[] }>("dbsync/plan/discovery", {
+        workspaceId: ws.id,
+        database: db,
+      });
+      const schemaStep = plan.steps.find((s) => s.purpose === "schemas");
+      if (!schemaStep) {
+        schemasByDb[db] = [];
+        continue;
+      }
+      const { payload: res } = await runQueryStep(ws.connectionId, schemaStep);
+      schemasByDb[db] = res.rows.map((r) => String(r[0] ?? "")).filter(Boolean);
+    } catch (e) {
+      errorsByDb[db] = String(e);
+      schemasByDb[db] = [];
+    }
+  }
+  return { schemasByDb, errorsByDb };
+}
+
+const MAX_PAGES = 40; // Safety cap: up to 200,000 rows per query step (handles giant Oracle-migrated schemas)
+const PAGE_SIZE = 5000;
+const MAX_CHUNK_BYTES = 180_000; // Always stay well below DBX plugin bridge request limit (~1-8 MiB)
+
+function chunkRowsByBytes(rows: unknown[][], maxBytes = MAX_CHUNK_BYTES): unknown[][][] {
+  const chunks: unknown[][][] = [];
+  let cur: unknown[][] = [];
+  let curBytes = 0;
+  for (const row of rows) {
+    const est = JSON.stringify(row).length + 2;
+    if (cur.length > 0 && curBytes + est > maxBytes) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 0;
+    }
+    cur.push(row);
+    curBytes += est;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+async function runQueryStepPaginated(
+  connectionId: string,
+  dialect: "postgres" | "oracle",
+  step: QueryStep,
+  timeoutMs: number,
+  onPage?: (page: number, rowCount: number, truncated: boolean, elapsedMs: number) => void,
+): Promise<QueryResultPayload> {
+  const maxRows = step.maxRows || PAGE_SIZE;
+  const first = await runQueryStep(connectionId, step, timeoutMs);
+  const firstMaybeMore = Boolean(first.payload.truncated) || first.payload.rows.length >= PAGE_SIZE;
+  onPage?.(1, first.payload.rows.length, firstMaybeMore, first.elapsedMs);
+
+  // Paginate whenever the host signals truncated OR returned a full PAGE_SIZE page.
+  if (!firstMaybeMore || maxRows < PAGE_SIZE || !/ORDER\s+BY/i.test(step.sql)) {
+    return first.payload;
+  }
+
+  const baseSQL = step.sql.replace(/;\s*$/, "");
+  const allRows = [...first.payload.rows];
+  let truncated = true;
+  for (let page = 2; page <= MAX_PAGES; page++) {
+    const offset = (page - 1) * PAGE_SIZE;
+    // Use ROWNUM wrapper for Oracle so pagination works on both 11g and 12c+.
+    const pagedSQL =
+      dialect === "oracle"
+        ? `SELECT * FROM (SELECT dbx_inner_.*, ROWNUM AS dbx_rn_ FROM (${baseSQL}) dbx_inner_ WHERE ROWNUM <= ${offset + PAGE_SIZE}) WHERE dbx_rn_ > ${offset}`
+        : `${baseSQL}\nLIMIT ${PAGE_SIZE} OFFSET ${offset}`;
+    const pagedStep: QueryStep = {
+      ...step,
+      sql: pagedSQL,
+      maxRows: PAGE_SIZE,
+    };
+    const next = await runQueryStep(connectionId, pagedStep, timeoutMs);
+    const maybeMore = Boolean(next.payload.truncated) || next.payload.rows.length >= PAGE_SIZE;
+    onPage?.(page, next.payload.rows.length, maybeMore, next.elapsedMs);
+    allRows.push(...next.payload.rows);
+    if (!maybeMore || next.payload.rows.length === 0) {
+      truncated = false;
+      break;
+    }
+  }
+  return {
+    stepId: step.id,
+    columns: first.payload.columns,
+    rows: allRows,
+    truncated,
+  };
+}
+
+async function streamTableChunks(
+  workspaceId: string,
+  database: string,
+  payload: QueryResultPayload,
+  onChunk?: (done: number, total: number) => void,
+): Promise<void> {
+  const chunks = chunkRowsByBytes(payload.rows, MAX_CHUNK_BYTES);
+  let done = 0;
+  for (const slice of chunks) {
+    await invoke(
+      "dbsync/tables/push",
+      {
+        workspaceId,
+        database,
+        result: {
+          stepId: payload.stepId,
+          columns: payload.columns,
+          rows: slice,
+          truncated: payload.truncated,
+        },
+      },
+      60000,
+    );
+    done += slice.length;
+    onChunk?.(done, payload.rows.length);
+  }
+}
+
+async function applyPayloadChunked(
+  workspaceId: string,
+  database: string,
+  payload: QueryResultPayload,
+  onChunk: (done: number, total: number, rep: SyncReport) => void,
+): Promise<SyncReport> {
+  const agg: SyncReport = {
+    workspaceId,
+    added: [],
+    updated: [],
+    deleted: [],
+    unchanged: 0,
+    durationMs: 0,
+  };
+  const total = payload.rows.length;
+  if (total === 0) return agg;
+
+  // Byte-size-aware chunking guarantees every bridge RPC stays well under DBX's limit.
+  const chunks = chunkRowsByBytes(payload.rows, MAX_CHUNK_BYTES);
+  let done = 0;
+  for (const slice of chunks) {
+    const rep = await invoke<SyncReport>(
+      "dbsync/apply/snapshot",
+      {
+        workspaceId,
+        database,
+        results: [
+          {
+            stepId: payload.stepId,
+            columns: payload.columns,
+            rows: slice,
+            truncated: payload.truncated,
+          },
+        ],
+        isFullReconcile: false,
+        skipIndexRebuild: true,
+        skipStateSave: true,
+      },
+      120000,
+    );
+    agg.added.push(...rep.added);
+    agg.updated.push(...rep.updated);
+    agg.deleted.push(...rep.deleted);
+    agg.unchanged += rep.unchanged;
+    agg.durationMs += rep.durationMs;
+    done += slice.length;
+    onChunk(done, total, rep);
+  }
+  return agg;
+}
+
+async function streamFingerprintChunks(
+  workspaceId: string,
+  database: string,
+  payload: QueryResultPayload,
+  onChunk?: (done: number, total: number) => void,
+): Promise<void> {
+  const chunks = chunkRowsByBytes(payload.rows, MAX_CHUNK_BYTES);
+  let done = 0;
+  for (const slice of chunks) {
+    await invoke(
+      "dbsync/fp/push",
+      {
+        workspaceId,
+        database,
+        result: {
+          stepId: payload.stepId,
+          columns: payload.columns,
+          rows: slice,
+          truncated: payload.truncated,
+        },
+      },
+      60000,
+    );
+    done += slice.length;
+    onChunk?.(done, payload.rows.length);
+  }
+}
+
+async function runCatalogSteps(
+  ws: WorkspaceMapping,
+  db: string,
+  scopeLabel: string,
+  steps: QueryStep[],
+  totalReport: SyncReport,
+  progress: (msg: string) => void,
+  emit: (entry: Omit<SyncLogEntry, "id" | "ts">) => void,
+  checkCancel: () => void,
+): Promise<{ allComplete: boolean }> {
+  const tableStepIDs = new Set([
+    "pg_columns",
+    "pg_constraints",
+    "pg_table_comments",
+    "ora_columns",
+    "ora_constraints",
+    "ora_table_comments",
+  ]);
+  let allComplete = true;
+  let tableBufferStarted = false;
+
+  for (let i = 0; i < steps.length; i++) {
+    checkCancel();
+    const step = steps[i];
+    const stepScope = `${scopeLabel} · ${step.id}`;
+    progress(`[${scopeLabel}] ${step.purpose} (${i + 1}/${steps.length})…`);
+    emit({
+      level: "step",
+      scope: stepScope,
+      message: `Executing ${step.purpose} query (${i + 1}/${steps.length})…`,
+    });
+
+    let payload: QueryResultPayload;
+    try {
+      payload = await runQueryStepPaginated(
+        ws.connectionId,
+        ws.dialect,
+        step,
+        60000,
+        (page, count, trunc, ms) => {
+          emit({
+            level: trunc && page === MAX_PAGES ? "warn" : "ok",
+            scope: page > 1 ? `${stepScope} p${page}` : stepScope,
+            message: `${count} row(s)${trunc ? (page === MAX_PAGES ? " — TRUNCATED (max pages reached)" : " — fetching next page…") : ""}`,
+            elapsedMs: ms,
+          });
+        },
+      );
+    } catch (e) {
+      emit({
+        level: "err",
+        scope: stepScope,
+        message: `Query failed/timed out: ${e}`,
+      });
+      throw new Error(`[${stepScope}] ${e}`);
+    }
+
+    if (payload.truncated) {
+      allComplete = false;
+    }
+
+    if (tableStepIDs.has(step.id)) {
+      if (!tableBufferStarted) {
+        await invoke("dbsync/tables/begin", { workspaceId: ws.id, database: db });
+        tableBufferStarted = true;
+      }
+      if (payload.rows.length > 0) {
+        progress(`[${scopeLabel}] Streaming ${step.purpose} (${payload.rows.length} rows)…`);
+        await streamTableChunks(ws.id, db, payload, (done, tot) => {
+          progress(`[${scopeLabel}] Streaming ${step.purpose} (${done}/${tot})…`);
+        });
+        emit({
+          level: "info",
+          scope: stepScope,
+          message: `Buffered ${payload.rows.length} ${step.purpose} row(s) in sidecar`,
+        });
+      }
+      const hasMoreTableSteps = steps.slice(i + 1).some((s) => tableStepIDs.has(s.id));
+      if (!hasMoreTableSteps && tableBufferStarted) {
+        progress(`[${scopeLabel}] Building & writing tables…`);
+        emit({
+          level: "step",
+          scope: `${scopeLabel} · tables`,
+          message: "Assembling CREATE TABLE DDL & writing files…",
+        });
+        const rep = await invoke<SyncReport>(
+          "dbsync/tables/flush",
+          { workspaceId: ws.id, database: db, skipStateSave: true },
+          120000,
+        );
+        totalReport.added.push(...rep.added);
+        totalReport.updated.push(...rep.updated);
+        totalReport.unchanged += rep.unchanged;
+        emit({
+          level: "ok",
+          scope: `${scopeLabel} · tables`,
+          message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
+          elapsedMs: rep.durationMs,
+        });
+        tableBufferStarted = false;
+      }
+      continue;
+    }
+
+    if (payload.rows.length > 0) {
+      progress(`[${scopeLabel}] Writing ${step.purpose} (${payload.rows.length} rows)…`);
+      const rep = await applyPayloadChunked(ws.id, db, payload, (done, tot) => {
+        progress(`[${scopeLabel}] Writing ${step.purpose} (${done}/${tot})…`);
+      });
+      totalReport.added.push(...rep.added);
+      totalReport.updated.push(...rep.updated);
+      totalReport.unchanged += rep.unchanged;
+      emit({
+        level: "ok",
+        scope: `${scopeLabel} · apply:${step.purpose}`,
+        message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
+        elapsedMs: rep.durationMs,
+      });
+    }
+  }
+
+  return { allComplete };
+}
+
+/**
+ * Runs a fast incremental sync via DBX Host API using server-side fingerprinting
+ * (Oracle ALL_OBJECTS.LAST_DDL_TIME and PostgreSQL per-type MD5 hashes).
+ * Zero raw DB passwords required; safe-deletes only when fingerprints complete cleanly.
+ */
+export async function runHostSync(
+  ws: WorkspaceMapping,
+  cfg: TeamConfig,
+  opts?: SyncRunOptions | ((msg: string) => void),
+): Promise<SyncReport> {
+  const options: SyncRunOptions = typeof opts === "function" ? { onProgress: opts } : opts || {};
+  const emit = (entry: Omit<SyncLogEntry, "id" | "ts">) => options.onLog?.(entry);
+  const progress = (msg: string) => options.onProgress?.(msg);
+  const checkCancel = () => {
+    if (options.isCancelled?.()) {
+      emit({ level: "warn", scope: ws.name, message: "Sync cancelled by user." });
+      throw new Error("Sync cancelled by user.");
+    }
+  };
+
+  const targetDbs =
+    cfg.dialect === "postgres" && cfg.databases && cfg.databases.length > 0
+      ? cfg.databases
+      : [ws.defaultDatabase || ""];
+
+  emit({
+    level: "info",
+    scope: ws.name,
+    message: `Starting ${cfg.dialect} sync for ${targetDbs.length} DB(s): ${targetDbs.map((d) => d || "(default)").join(", ")}`,
+  });
+
+  const totalReport: SyncReport = {
+    workspaceId: ws.id,
+    added: [],
+    updated: [],
+    deleted: [],
+    unchanged: 0,
+    durationMs: 0,
+  };
+  const t0 = performance.now();
+
+  for (const db of targetDbs) {
+    checkCancel();
+    const dbLabel = db || "(default)";
+    progress(`Discovering schemas in ${dbLabel}…`);
+    emit({ level: "step", scope: dbLabel, message: "Discovering schemas…" });
+
+    let activeSchemas: string[] = [];
+    try {
+      const scope = await discoverDatabaseScope(ws, db);
+      activeSchemas = scope.schemas;
+      emit({
+        level: "ok",
+        scope: dbLabel,
+        message: `Found ${activeSchemas.length} schema(s) on server`,
+      });
+    } catch (e) {
+      emit({
+        level: "err",
+        scope: dbLabel,
+        message: `Schema discovery failed: ${e}`,
+      });
+      throw new Error(`[${dbLabel} / schemas] ${e}`);
+    }
+
+    const fpPlan = await invoke<{ step: QueryStep | null; steps?: QueryStep[]; schemas: string[] }>(
+      "dbsync/plan/fingerprints",
+      { workspaceId: ws.id, database: db, schemas: activeSchemas },
+    );
+    const filteredSchemas = fpPlan.schemas || activeSchemas;
+    const fpSteps = fpPlan.steps?.length ? fpPlan.steps : fpPlan.step ? [fpPlan.step] : [];
+    emit({
+      level: "info",
+      scope: dbLabel,
+      message: `Filtered target schemas (${filteredSchemas.length}): ${filteredSchemas.join(", ") || "(none)"}`,
+    });
+
+    // Begin chunked apply & fingerprint session for this DB.
+    await invoke("dbsync/apply/begin", { workspaceId: ws.id, database: db });
+    let dbAllComplete = true;
+    let dbFinalized = false;
+
+    try {
+      let useFullCatalog = fpSteps.length === 0;
+      let ranFingerprint = false;
+
+      if (fpSteps.length > 0) {
+        ranFingerprint = true;
+        await invoke("dbsync/fp/begin", { workspaceId: ws.id, database: db });
+        let fpComplete = true;
+        let totalFpRows = 0;
+
+        for (let i = 0; i < fpSteps.length; i++) {
+          checkCancel();
+          const step = fpSteps[i];
+          const stepScope = `${dbLabel} · ${step.id}`;
+          progress(`[${dbLabel}] Fingerprinting ${step.purpose} (${i + 1}/${fpSteps.length})…`);
+          emit({
+            level: "step",
+            scope: stepScope,
+            message: `Checking ${step.purpose} (${i + 1}/${fpSteps.length})…`,
+          });
+          try {
+            const payload = await runQueryStepPaginated(
+              ws.connectionId,
+              ws.dialect,
+              step,
+              60000,
+              (page, count, trunc, ms) => {
+                emit({
+                  level: trunc && page === MAX_PAGES ? "warn" : "ok",
+                  scope: page > 1 ? `${stepScope} p${page}` : stepScope,
+                  message: `${count} fingerprint(s)${trunc ? (page === MAX_PAGES ? " — TRUNCATED" : " — next page…") : ""}`,
+                  elapsedMs: ms,
+                });
+              },
+            );
+            if (payload.truncated) fpComplete = false;
+            totalFpRows += payload.rows.length;
+            if (payload.rows.length > 0) {
+              await streamFingerprintChunks(ws.id, db, payload);
+            }
+          } catch (e) {
+            emit({ level: "err", scope: stepScope, message: String(e) });
+            throw new Error(`[${stepScope}] ${e}`);
+          }
+        }
+
+        if (!fpComplete) dbAllComplete = false;
+
+        const diffRes = await invoke<{
+          changedCount: number;
+          totalCount: number;
+          useFullCatalog: boolean;
+          steps: QueryStep[];
+        }>(
+          "dbsync/fp/diff",
+          {
+            workspaceId: ws.id,
+            database: db,
+            schemas: filteredSchemas,
+            complete: fpComplete && cfg.dialect === "postgres",
+          },
+          60000,
+        );
+
+        // Oracle fingerprints don't cover every DDL delete safely unless full check succeeds.
+        if (cfg.dialect === "oracle") {
+          dbAllComplete = false;
+        }
+
+        emit({
+          level: "info",
+          scope: `${dbLabel} · diff`,
+          message: `Scanned ${diffRes.totalCount || totalFpRows} fingerprint(s): ${diffRes.changedCount} new/changed${diffRes.useFullCatalog ? " (using fast batched catalog fetch)" : ""}`,
+        });
+
+        if (diffRes.changedCount === 0) {
+          totalReport.unchanged += diffRes.totalCount || totalFpRows;
+        } else if (diffRes.useFullCatalog) {
+          useFullCatalog = true;
+        } else if (diffRes.steps?.length > 0) {
+          totalReport.unchanged += Math.max(0, (diffRes.totalCount || totalFpRows) - diffRes.changedCount);
+          const res = await runCatalogSteps(
+            ws,
+            db,
+            `${dbLabel} (delta)`,
+            diffRes.steps,
+            totalReport,
+            progress,
+            emit,
+            checkCancel,
+          );
+          if (!res.allComplete) dbAllComplete = false;
+        }
+      }
+
+      if (useFullCatalog) {
+        // For PostgreSQL with multiple schemas, query per-schema to avoid timeouts & 5000-row truncation.
+        const schemaBatches: string[][] =
+          cfg.dialect === "postgres" && filteredSchemas.length > 1
+            ? filteredSchemas.map((s) => [s])
+            : [filteredSchemas];
+
+        for (const batch of schemaBatches) {
+          if (batch.length === 0) continue;
+          const scopeLabel = batch.length === 1 ? `${dbLabel}.${batch[0]}` : dbLabel;
+          const catPlan = await invoke<{ steps: QueryStep[]; changedCount: number }>(
+            "dbsync/plan/catalog",
+            {
+              workspaceId: ws.id,
+              database: db,
+              schemas: batch,
+            },
+          );
+          const res = await runCatalogSteps(
+            ws,
+            db,
+            scopeLabel,
+            catPlan.steps || [],
+            totalReport,
+            progress,
+            emit,
+            checkCancel,
+          );
+          if (!res.allComplete) dbAllComplete = false;
+        }
+      } else if (!ranFingerprint) {
+        dbAllComplete = false;
+      }
+
+      // Finalize DB session (Safe Delete Guard + save state once + rebuild fuzzy index once).
+      const fin = await invoke<SyncReport>(
+        "dbsync/apply/finalize",
+        {
+          workspaceId: ws.id,
+          database: db,
+          complete: dbAllComplete,
+        },
+        120000,
+      );
+      dbFinalized = true;
+      totalReport.deleted.push(...fin.deleted);
+      totalReport.skippedDelete = totalReport.skippedDelete || fin.skippedDelete;
+      emit({
+        level: fin.skippedDelete ? "warn" : "ok",
+        scope: `${dbLabel} · finalize`,
+        message: fin.skippedDelete
+          ? "Finished (Safe Delete Guard skipped deletions — incremental or truncated)."
+          : `Reconciled: -${fin.deleted.length} deleted`,
+        elapsedMs: fin.durationMs,
+      });
+    } finally {
+      if (!dbFinalized) {
+        await invoke(
+          "dbsync/apply/finalize",
+          {
+            workspaceId: ws.id,
+            database: db,
+            complete: false,
+          },
+          60000,
+        ).catch(() => {});
+      }
+    }
+  }
+
+  totalReport.durationMs = Math.round(performance.now() - t0);
+  emit({
+    level: "ok",
+    scope: ws.name,
+    message: `Done! +${totalReport.added.length} ~${totalReport.updated.length} -${totalReport.deleted.length} (${totalReport.unchanged} unchanged)`,
+    elapsedMs: totalReport.durationMs,
+  });
+  return totalReport;
+}
+
+/**
+ * Handles debounced realtime DDL observation events using fast targeted fetch & verified single-object DROP.
+ */
+export async function runTargetedSync(
+  ws: WorkspaceMapping,
+  events: PendingDDLEvent[],
+  cfg: TeamConfig,
+  onProgress?: (msg: string) => void,
+): Promise<SyncReport> {
+  const needsFull = events.some((e) => e.parsed.needsSchemaReconcile);
+  if (needsFull) {
+    return runHostSync(ws, cfg, onProgress);
+  }
+  const merged: SyncReport = {
+    workspaceId: ws.id,
+    added: [],
+    updated: [],
+    deleted: [],
+    unchanged: 0,
+    durationMs: 0,
+  };
+  for (const ev of events) {
+    const db =
+      cfg.dialect === "oracle"
+        ? ws.defaultDatabase || ""
+        : ev.database || ws.defaultDatabase || "";
+    if (ev.parsed.action === "DROP") {
+      const verify = await invoke<{ step: QueryStep | null }>("dbsync/plan/verifyDrop", {
+        workspaceId: ws.id,
+        database: db,
+        parsed: ev.parsed,
+      });
+      if (!verify.step) {
+        return runHostSync(ws, cfg, onProgress);
+      }
+      onProgress?.(`Verifying drop of ${ev.parsed.schema || ""}.${ev.parsed.name || ""}…`);
+      const { payload } = await runQueryStep(ws.connectionId, verify.step, 30000);
+      if (payload.rows.length === 0) {
+        const rep = await invoke<SyncReport>("dbsync/apply/dropIfMissing", {
+          workspaceId: ws.id,
+          database: db,
+          parsed: ev.parsed,
+        });
+        merged.deleted.push(...rep.deleted);
+      }
+      continue;
+    }
+
+    const plan = await invoke<{ steps: QueryStep[] }>("dbsync/plan/targeted", {
+      workspaceId: ws.id,
+      database: db,
+      parsed: ev.parsed,
+    });
+    if (!plan.steps.length) continue;
+    onProgress?.(`Syncing ${ev.parsed.schema || ""}.${ev.parsed.name || ""}…`);
+    const results: QueryResultPayload[] = [];
+    for (const step of plan.steps) {
+      const { payload } = await runQueryStep(ws.connectionId, step, 60000);
+      results.push(payload);
+    }
+    const rep = await invoke<SyncReport>("dbsync/apply/snapshot", {
+      workspaceId: ws.id,
+      database: db,
+      results,
+      isFullReconcile: false,
+    });
+    merged.added.push(...rep.added);
+    merged.updated.push(...rep.updated);
+    merged.deleted.push(...rep.deleted);
+    merged.unchanged += rep.unchanged;
+    merged.durationMs += rep.durationMs;
+  }
+  return merged;
+}
+
+/**
+ * Optional DBX host.ai commit message summarizer.
+ */
+export async function summarizeCommitWithAI(diffText: string, fileList: string[]): Promise<string> {
+  const ai = window.dbxPlugin?.ai;
+  if (!window.dbxPlugin?.capabilities?.aiCompletion || !ai?.listModels || !ai?.generateText) {
+    throw new Error("DBX AI text completion is not available on this host.");
+  }
+  const models: DbxAiModel[] = await ai.listModels();
+  if (!models.length) {
+    throw new Error("No API AI model configured in DBX Settings.");
+  }
+  const picked = models.find((m) => m.isDefault) || models[0];
+  const prompt = [
+    "Write a single concise Conventional Commit message (e.g. 'feat(db): update procedure hr.sp_calc') for these database DDL changes.",
+    "Return ONLY the commit message line (max 72 chars), no quotes, no markdown.",
+    "",
+    "Changed files:",
+    fileList.slice(0, 30).join("\n"),
+    "",
+    "Diff excerpt:",
+    diffText.slice(0, 6000),
+  ].join("\n");
+  const res = await ai.generateText({
+    configId: picked.configId,
+    model: picked.model,
+    prompt,
+  });
+  return res.text.trim().replace(/^["'`]|["'`]$/g, "");
+}

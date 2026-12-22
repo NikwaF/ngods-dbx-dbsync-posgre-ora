@@ -1,0 +1,610 @@
+package git
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// FileChange represents one changed file parsed from `git status --porcelain=v1 -z -uall`.
+type FileChange struct {
+	Path      string `json:"path"`
+	OrigPath  string `json:"origPath,omitempty"`
+	Status    string `json:"status"` // "A", "M", "D", "R", "U"
+	Staged    bool   `json:"staged"`
+	Untracked bool   `json:"untracked,omitempty"`
+}
+
+// RepoStatus summarizes the Git repository state.
+type RepoStatus struct {
+	IsRepo    bool         `json:"isRepo"`
+	Branch    string       `json:"branch"`
+	Upstream  string       `json:"upstream,omitempty"`
+	Ahead     int          `json:"ahead"`
+	Behind    int          `json:"behind"`
+	Staged    []FileChange `json:"staged"`
+	Unstaged  []FileChange `json:"unstaged"`
+	HasRemote bool         `json:"hasRemote"`
+}
+
+// BranchInfo lists local/remote branches.
+type BranchInfo struct {
+	Current  string   `json:"current"`
+	Local    []string `json:"local"`
+	Remote   []string `json:"remote"`
+}
+
+// RemoteInfo describes a configured Git remote (fetch/push URLs).
+type RemoteInfo struct {
+	Name     string `json:"name"`
+	FetchURL string `json:"fetchUrl"`
+	PushURL  string `json:"pushUrl,omitempty"`
+}
+
+// Service runs system Git CLI commands safely (no shell, inherits OS SSH/GCM auth).
+type Service struct {
+	timeout time.Duration
+}
+
+func NewService() *Service {
+	return &Service{timeout: 30 * time.Second}
+}
+
+func (s *Service) run(ctx context.Context, dir string, args ...string) (string, string, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	// Prevent interactive terminal prompts from hanging inside the sidecar.
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+// Status reads branch, ahead/behind, and staged/unstaged file lists.
+func (s *Service) Status(ctx context.Context, repoPath string) (*RepoStatus, error) {
+	res := &RepoStatus{
+		Staged:   []FileChange{},
+		Unstaged: []FileChange{},
+	}
+	if _, _, err := s.run(ctx, repoPath, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return res, nil
+	}
+	res.IsRepo = true
+
+	// Branch & ahead/behind via -b --porcelain=v1 -z (single fast git call).
+	out, stderr, err := s.run(ctx, repoPath, "status", "--porcelain=v1", "-b", "-z", "-uall")
+	if err != nil {
+		return nil, fmt.Errorf("git status failed: %s", strings.TrimSpace(stderr))
+	}
+	parsePorcelainStatus(out, res)
+
+	if remOut, _, remErr := s.run(ctx, repoPath, "remote"); remErr == nil && strings.TrimSpace(remOut) != "" {
+		res.HasRemote = true
+	}
+	return res, nil
+}
+
+func parsePorcelainStatus(raw string, res *RepoStatus) {
+	entries := strings.Split(raw, "\x00")
+	for i := 0; i < len(entries); i++ {
+		e := entries[i]
+		if e == "" {
+			continue
+		}
+		if strings.HasPrefix(e, "## ") {
+			parseBranchHeader(strings.TrimPrefix(e, "## "), res)
+			continue
+		}
+		if len(e) < 4 {
+			continue
+		}
+		x := e[0]
+		y := e[1]
+		path := filepath.ToSlash(e[3:])
+		origPath := ""
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(entries) {
+			origPath = filepath.ToSlash(entries[i+1])
+			i++
+		}
+		if x == '?' && y == '?' {
+			res.Unstaged = append(res.Unstaged, FileChange{
+				Path:      path,
+				Status:    "U",
+				Staged:    false,
+				Untracked: true,
+			})
+			continue
+		}
+		if x != ' ' && x != '?' {
+			res.Staged = append(res.Staged, FileChange{
+				Path:     path,
+				OrigPath: origPath,
+				Status:   string(x),
+				Staged:   true,
+			})
+		}
+		if y != ' ' && y != '?' {
+			res.Unstaged = append(res.Unstaged, FileChange{
+				Path:     path,
+				OrigPath: origPath,
+				Status:   string(y),
+				Staged:   false,
+			})
+		}
+	}
+}
+
+func parseBranchHeader(hdr string, res *RepoStatus) {
+	hdr = strings.TrimSpace(hdr)
+	if strings.HasPrefix(hdr, "No commits yet on ") {
+		res.Branch = strings.TrimPrefix(hdr, "No commits yet on ")
+		return
+	}
+	if strings.HasPrefix(hdr, "Initial commit on ") {
+		res.Branch = strings.TrimPrefix(hdr, "Initial commit on ")
+		return
+	}
+	// Format: main...origin/main [ahead 1, behind 2]
+	if idx := strings.Index(hdr, " ["); idx >= 0 {
+		meta := strings.TrimSuffix(hdr[idx+2:], "]")
+		hdr = hdr[:idx]
+		for _, part := range strings.Split(meta, ",") {
+			part = strings.TrimSpace(part)
+			if strings.HasPrefix(part, "ahead ") {
+				_, _ = fmt.Sscanf(strings.TrimPrefix(part, "ahead "), "%d", &res.Ahead)
+			} else if strings.HasPrefix(part, "behind ") {
+				_, _ = fmt.Sscanf(strings.TrimPrefix(part, "behind "), "%d", &res.Behind)
+			}
+		}
+	}
+	if idx := strings.Index(hdr, "..."); idx >= 0 {
+		res.Branch = hdr[:idx]
+		res.Upstream = hdr[idx+3:]
+	} else {
+		res.Branch = hdr
+	}
+}
+
+// Diff returns unified diff text for a single file (lazy-loaded).
+func (s *Service) Diff(ctx context.Context, repoPath, relPath string, staged bool, untracked bool) (string, error) {
+	if relPath == "" {
+		return "", errors.New("path is required")
+	}
+	if untracked {
+		abs := filepath.Join(repoPath, filepath.FromSlash(relPath))
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return "", err
+		}
+		return formatNewFileDiff(relPath, string(data)), nil
+	}
+	args := []string{"diff", "--no-color", "-U5"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	args = append(args, "--", relPath)
+	out, stderr, err := s.run(ctx, repoPath, args...)
+	if err != nil {
+		return "", fmt.Errorf("git diff failed: %s", strings.TrimSpace(stderr))
+	}
+	if strings.TrimSpace(out) == "" && !staged {
+		// Newly added file staged or empty diff fallback.
+		return "", nil
+	}
+	return out, nil
+}
+
+func formatNewFileDiff(relPath, content string) string {
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("diff --git a/%s b/%s\n", relPath, relPath))
+	b.WriteString("new file mode 100644\n")
+	b.WriteString("--- /dev/null\n")
+	b.WriteString(fmt.Sprintf("+++ b/%s\n", relPath))
+	b.WriteString(fmt.Sprintf("@@ -0,0 +1,%d @@\n", len(lines)))
+	for _, l := range lines {
+		b.WriteByte('+')
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// Stage adds specified paths (or all when paths is empty).
+func (s *Service) Stage(ctx context.Context, repoPath string, paths []string) error {
+	args := []string{"add"}
+	if len(paths) == 0 {
+		args = append(args, "-A")
+	} else {
+		args = append(args, "--")
+		args = append(args, paths...)
+	}
+	stageCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	if _, stderr, err := s.run(stageCtx, repoPath, args...); err != nil {
+		return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// Unstage removes paths from the index (or all staged files when paths is empty).
+func (s *Service) Unstage(ctx context.Context, repoPath string, paths []string) error {
+	// Works both with and without an initial commit.
+	args := []string{"reset", "-q", "HEAD", "--"}
+	if len(paths) > 0 {
+		args = append(args, paths...)
+	}
+	if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
+		// Fallback for repos with no commits yet.
+		rmArgs := []string{"rm", "--cached", "-r", "-q", "--"}
+		if len(paths) == 0 {
+			rmArgs = append(rmArgs, ".")
+		} else {
+			rmArgs = append(rmArgs, paths...)
+		}
+		if _, stderr2, err2 := s.run(ctx, repoPath, rmArgs...); err2 != nil {
+			return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+		}
+	}
+	return nil
+}
+
+// Discard restores tracked files or removes untracked files.
+func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, untracked bool) error {
+	if len(paths) == 0 {
+		return errors.New("paths required for discard")
+	}
+	if untracked {
+		for _, p := range paths {
+			if strings.Contains(p, "..") || filepath.IsAbs(p) {
+				return fmt.Errorf("unsafe path: %s", p)
+			}
+			abs := filepath.Join(repoPath, filepath.FromSlash(p))
+			if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	}
+	args := append([]string{"checkout", "--"}, paths...)
+	if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
+		return fmt.Errorf("git discard failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// Commit commits currently staged changes with message.
+func (s *Service) Commit(ctx context.Context, repoPath, message string) (string, error) {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return "", errors.New("commit message is required")
+	}
+	commitCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	out, stderr, err := s.run(commitCtx, repoPath, "commit", "-m", msg)
+	if err != nil {
+		return "", fmt.Errorf("git commit failed: %s", strings.TrimSpace(stderr+out))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// Push pushes current branch to remote origin (setting upstream when requested or missing).
+func (s *Service) Push(ctx context.Context, repoPath string, setUpstream bool) (string, error) {
+	status, err := s.Status(ctx, repoPath)
+	if err != nil {
+		return "", err
+	}
+	args := []string{"push"}
+	if setUpstream || (status.Upstream == "" && status.Branch != "") {
+		args = append(args, "-u", "origin", status.Branch)
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	out, stderr, err := s.run(pushCtx, repoPath, args...)
+	if err != nil {
+		return "", fmt.Errorf("git push failed: %s", strings.TrimSpace(stderr+out))
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg == "" {
+		msg = strings.TrimSpace(out)
+	}
+	if msg == "" {
+		msg = "Pushed successfully"
+	}
+	return msg, nil
+}
+
+// Pull runs git pull --ff-only.
+func (s *Service) Pull(ctx context.Context, repoPath string) (string, error) {
+	pullCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	out, stderr, err := s.run(pullCtx, repoPath, "pull", "--ff-only")
+	if err != nil {
+		return "", fmt.Errorf("git pull failed: %s", strings.TrimSpace(stderr+out))
+	}
+	return strings.TrimSpace(out + stderr), nil
+}
+
+// Fetch runs git fetch --prune.
+func (s *Service) Fetch(ctx context.Context, repoPath string) (string, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	out, stderr, err := s.run(fetchCtx, repoPath, "fetch", "--prune")
+	if err != nil {
+		return "", fmt.Errorf("git fetch failed: %s", strings.TrimSpace(stderr+out))
+	}
+	return strings.TrimSpace(out + stderr), nil
+}
+
+// Branches returns current, local, and remote branches.
+func (s *Service) Branches(ctx context.Context, repoPath string) (*BranchInfo, error) {
+	info := &BranchInfo{Local: []string{}, Remote: []string{}}
+	cur, _, _ := s.run(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+	info.Current = strings.TrimSpace(cur)
+
+	locOut, _, err := s.run(ctx, repoPath, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if err == nil {
+		for _, line := range strings.Split(locOut, "\n") {
+			b := strings.TrimSpace(line)
+			if b != "" {
+				info.Local = append(info.Local, b)
+			}
+		}
+	}
+	remOut, _, err := s.run(ctx, repoPath, "for-each-ref", "--format=%(refname:short)", "refs/remotes")
+	if err == nil {
+		for _, line := range strings.Split(remOut, "\n") {
+			b := strings.TrimSpace(line)
+			if b != "" && !strings.HasSuffix(b, "/HEAD") {
+				info.Remote = append(info.Remote, b)
+			}
+		}
+	}
+	sort.Strings(info.Local)
+	sort.Strings(info.Remote)
+	return info, nil
+}
+
+// Checkout switches to an existing branch or creates a new one.
+func (s *Service) Checkout(ctx context.Context, repoPath, branch string, createNew bool) error {
+	b := strings.TrimSpace(branch)
+	if b == "" {
+		return errors.New("branch name is required")
+	}
+	args := []string{"checkout"}
+	if createNew {
+		args = append(args, "-b")
+	}
+	args = append(args, b)
+	if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
+		return fmt.Errorf("git checkout failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// Init initializes a new Git repository (creating the folder if missing).
+func (s *Service) Init(ctx context.Context, repoPath string) error {
+	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+		return err
+	}
+	if _, stderr, err := s.run(ctx, repoPath, "init"); err != nil {
+		return fmt.Errorf("git init failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// Clone clones a remote Git repository into targetDir.
+func (s *Service) Clone(ctx context.Context, remoteURL, targetDir string) error {
+	if strings.TrimSpace(remoteURL) == "" || strings.TrimSpace(targetDir) == "" {
+		return errors.New("remoteUrl and targetDir are required")
+	}
+	cloneCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	if _, stderr, err := s.run(cloneCtx, "", "clone", remoteURL, targetDir); err != nil {
+		return fmt.Errorf("git clone failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ListRemotes parses `git remote -v` into sorted RemoteInfo entries.
+func (s *Service) ListRemotes(ctx context.Context, repoPath string) ([]RemoteInfo, error) {
+	if _, _, err := s.run(ctx, repoPath, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return []RemoteInfo{}, nil
+	}
+	out, stderr, err := s.run(ctx, repoPath, "remote", "-v")
+	if err != nil {
+		return nil, fmt.Errorf("git remote failed: %s", strings.TrimSpace(stderr))
+	}
+	byName := map[string]*RemoteInfo{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name, url := fields[0], fields[1]
+		kind := ""
+		if len(fields) >= 3 {
+			kind = strings.Trim(fields[2], "()")
+		}
+		info := byName[name]
+		if info == nil {
+			info = &RemoteInfo{Name: name}
+			byName[name] = info
+		}
+		if kind == "push" {
+			info.PushURL = url
+		} else {
+			info.FetchURL = url
+		}
+	}
+	res := make([]RemoteInfo, 0, len(byName))
+	for _, info := range byName {
+		if info.FetchURL == "" && info.PushURL != "" {
+			info.FetchURL = info.PushURL
+		}
+		res = append(res, *info)
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].Name == "origin" {
+			return true
+		}
+		if res[j].Name == "origin" {
+			return false
+		}
+		return res[i].Name < res[j].Name
+	})
+	return res, nil
+}
+
+// SetRemote adds a remote if missing, or updates its URL if it already exists.
+func (s *Service) SetRemote(ctx context.Context, repoPath, name, url string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "origin"
+	}
+	if err := validateRemoteName(name); err != nil {
+		return err
+	}
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return errors.New("remote URL is required")
+	}
+	if strings.HasPrefix(url, "-") {
+		return errors.New("invalid remote URL")
+	}
+	_, _, getErr := s.run(ctx, repoPath, "remote", "get-url", "--", name)
+	if getErr == nil {
+		if _, stderr, err := s.run(ctx, repoPath, "remote", "set-url", name, url); err != nil {
+			return fmt.Errorf("git remote set-url failed: %s", strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	if _, stderr, err := s.run(ctx, repoPath, "remote", "add", name, url); err != nil {
+		return fmt.Errorf("git remote add failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveRemote deletes a configured Git remote.
+func (s *Service) RemoveRemote(ctx context.Context, repoPath, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "origin"
+	}
+	if err := validateRemoteName(name); err != nil {
+		return err
+	}
+	if _, stderr, err := s.run(ctx, repoPath, "remote", "remove", name); err != nil {
+		return fmt.Errorf("git remote remove failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func validateRemoteName(name string) error {
+	if strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("invalid remote name: %q", name)
+	}
+	return nil
+}
+
+// SuggestCommitMessage builds a deterministic Conventional Commit message from changed SQL paths.
+func SuggestCommitMessage(changes []FileChange) string {
+	if len(changes) == 0 {
+		return "chore(db): update schema objects"
+	}
+	added, modified, deleted := 0, 0, 0
+	var labels []string
+	for _, c := range changes {
+		switch c.Status {
+		case "A", "U":
+			added++
+		case "D":
+			deleted++
+		default:
+			modified++
+		}
+		if len(labels) < 3 {
+			labels = append(labels, shortObjectLabel(c.Path))
+		}
+	}
+
+	prefix := "chore(db)"
+	action := "update"
+	if deleted > 0 && added == 0 && modified == 0 {
+		prefix = "refactor(db)"
+		action = "drop"
+	} else if added > 0 && modified == 0 && deleted == 0 {
+		prefix = "feat(db)"
+		action = "add"
+	} else if modified > 0 && added == 0 && deleted == 0 {
+		prefix = "feat(db)"
+		action = "update"
+	}
+
+	summary := strings.Join(labels, ", ")
+	if len(changes) > len(labels) {
+		summary = fmt.Sprintf("%s (+%d more)", summary, len(changes)-len(labels))
+	}
+	return fmt.Sprintf("%s: %s %s", prefix, action, summary)
+}
+
+func shortObjectLabel(relPath string) string {
+	clean := strings.TrimSuffix(filepath.ToSlash(relPath), ".sql")
+	parts := strings.Split(clean, "/")
+	if len(parts) >= 3 {
+		schema := parts[len(parts)-3]
+		objType := singularType(parts[len(parts)-2])
+		name := parts[len(parts)-1]
+		return fmt.Sprintf("%s %s.%s", objType, schema, name)
+	}
+	return clean
+}
+
+func singularType(folder string) string {
+	switch folder {
+	case "tables":
+		return "table"
+	case "views":
+		return "view"
+	case "materialized_views":
+		return "matview"
+	case "indexes":
+		return "index"
+	case "triggers":
+		return "trigger"
+	case "procedures":
+		return "procedure"
+	case "functions":
+		return "function"
+	case "packages":
+		return "package"
+	case "package_bodies":
+		return "package body"
+	case "sequences":
+		return "sequence"
+	case "types":
+		return "type"
+	default:
+		return folder
+	}
+}

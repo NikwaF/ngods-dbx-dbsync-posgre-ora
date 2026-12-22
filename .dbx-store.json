@@ -1,0 +1,13 @@
+{
+  "name": "DB Git Sync",
+  "description": "Sync PostgreSQL and Oracle database schema objects to a local Git repository with guided staging, diff, commit, push, and fuzzy search.",
+  "icon": "assets/plugin.svg",
+  "license": "Apache-2.0",
+  "releaseNotes": "Initial release.",
+  "localizations": {
+    "zh-CN": {
+      "name": "DB Git Sync",
+      "description": "Sync PostgreSQL and Oracle database schema objects to a local Git repository with guided staging, diff, commit, push, and fuzzy search."
+    }
+  }
+}

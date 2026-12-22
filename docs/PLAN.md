@@ -1,0 +1,168 @@
+# DB Git Sync (`io.ngods.dbsync`) — Detailed Plan & Architecture
+
+Plugin resmi **DBX** (`https://dbxio.com` / `t8y2/dbx`) untuk sinkronisasi objek database (**PostgreSQL** & **Oracle**) ke repositori Git lokal secara terstruktur, cepat, aman, dan dilengkapi UI Source Control ala VS Code serta Fuzzy Finder instan.
+
+---
+
+## 1. Tujuan & Keputusan Desain Utama
+
+| Area | Keputusan |
+| :--- | :--- |
+| **Platform** | DBX Desktop (`>=0.6.0`, teruji di `0.6.83-beta.20261216.1`), Host API `^1.4`, paket `.dbxp` |
+| **Plugin ID & Nama** | `io.ngods.dbsync` — **DB Git Sync** |
+| **Database Engine** | **PostgreSQL** (teruji enterprise ~29.637 objek) & **Oracle Database 11g+** (teruji enterprise ~16.756 objek) |
+| **Arah Sync** | **1-Way (DB → Local Git)** pada MVP; arsitektur siap diperluas ke **2-Way (Git → DB Apply/Deploy)** di Fase 4 |
+| **Pemicu Sync** | Event-driven realtime (`host.observe:queries` → `host/observation` + debouncer 400ms), tombol **Sync Now**, dan polling background opsional (default off) |
+| **Cakupan Objek** | `tables`, `views`, `materialized_views`, `indexes`, `triggers`, `procedures`, `functions`, `packages`, `package_bodies`, `sequences`, `types` |
+| **Struktur Folder** | Single-DB: `<schema>/<type>/<name>.sql` · Multi-DB (PG): `<database>/<schema>/<type>/<name>.sql` · Overload PG: `<name>__<sig>.sql` · Opsional prefix `baseDir` |
+| **Normalisasi DDL** | Portable DDL (strip `TABLESPACE`, `STORAGE`/`PCTFREE`/`SEGMENT CREATION`, `OWNER TO`, `EDITIONABLE`, normalkan LF, jaga indentasi asli body routine) |
+| **Objek di-DROP** | Auto-delete file lokal yang pernah di-track (**Safe Delete Guard**: hanya saat full reconcile selesai `complete=true` tanpa error/truncation) |
+| **Filter Scope (4-Level)** | 1) Koneksi opt-in · 2) `databases` whitelist (PG) · 3) `databaseSchemas` per-DB / `schemas` include-exclude + default system schemas · 4) `objects.types` & `include/excludePatterns` |
+| **Git Flow & Auth** | System `git` CLI (mewarisi SSH key, Git Credential Manager, `~/.gitconfig`), `init` / `clone` / existing repo, staging selektif, lazy diff, commit & push, branch switcher + Fetch/Pull, **Branch-Env Guard** |
+| **Commit Message** | Rule-based Conventional Commits otomatis + tombol opsional **AI Summarize** via `host.ai` |
+| **Akses DB & Kredensial** | Utamakan **DBX Host API (`host.data:read`)** tanpa password mentah; helper native OS Keyring (`advapi32.dll` Windows Credential Manager) siap untuk fallback direct driver (`pgx`/`go-ora`) |
+| **Split Config** | Shared team config di `.dbsync.json` (committed ke Git) + mapping lokal & state cache di `DBX_PLUGIN_DATA_DIR` (tidak pernah di-commit) |
+| **Tech Stack** | **Go Sidecar** (`dbx-plugin-sdk` Go, stdlib minimal deps) + **Svelte 5 / TypeScript / Vite** |
+| **Performa & Pencarian** | Streaming chunk `<=180 KB`, auto-pagination `LIMIT 5000 OFFSET`, 8-worker parallel disk write, in-memory state cache, capped UI changes list (`250`), dan **Fuzzy Finder (`Ctrl+K`/`Ctrl+P`)** in-memory (<20ms @ 10k objek) + parallel SQL text search |
+
+---
+
+## 2. Arsitektur Sistem & Alur Data
+
+```text
+DBX Desktop (Host)
+├── SQL / Object Editor ──(query.finished)──► host/observation notification ──► Go Sidecar Debouncer (400ms)
+│                                                                               └── emits dbsync/ddlDetected ──► UI
+├── Host API (window.dbxPlugin)
+│   ├── host.connections:read   → daftar koneksi bebas kredensial
+│   ├── host.data:read          → 1 read-only SQL statement (consent per koneksi, max 5000 row / 60s)
+│   ├── host.observe:queries    → stream DDL query.finished (SQL cap 16 KiB)
+│   ├── host.ai                 → opsional generate commit message (konfirmasi user)
+│   └── host.storage / events   → komunikasi UI ↔ sidecar (stdio-jsonl)
+└── Plugin Workbench Tab (Svelte 5 + Vite)
+    ├── App.svelte              → Source Control UI + Branch Switcher + Verbose Sync Log Drawer
+    ├── api.ts                  → Orchestrator queryData, pagination, byte-chunk streaming
+    ├── FuzzyFinder.svelte      → Ctrl+K/Ctrl+P object fuzzy index + parallel SQL content search
+    ├── DiffViewer.svelte       → Lazy-loaded unified SQL diff & file preview
+    ├── SettingsModal.svelte    → Workspace & .dbsync.json editor + per-DB schema discovery
+    └── ConfirmDialog.svelte    → Dialog in-page (pengganti window.confirm/alert yang diblok sandbox)
+```
+
+### Kontrak Manifest & Permissions (`manifest.json`)
+- `engines`: `dbx >= 0.6.0`, `host_api ^1.4`
+- `permissions`: `host.events`, `host.workbench`, `host.connections:read`, `host.data:read`, `host.schema:read`, `host.storage`, `host.observe:queries`, `host.ai`
+- `contributions`:
+  - `workbench`: `io.ngods.dbsync.workbench`
+  - `command`: `io.ngods.dbsync.open`
+  - `menus`: `commandPalette` & `appSidebar` (**wajib** `group: "navigation"` sesuai host word list DBX)
+  - `context-menu`: `connection`, `table`, `routine` (declarative `open-workbench`)
+
+---
+
+## 3. Protokol RPC Go Sidecar (`backend/main.go`)
+
+| Method | Fungsi |
+| :--- | :--- |
+| `dbsync/ping` | Cek kesehatan sidecar, versi, `dataDir`, jumlah workspace |
+| `dbsync/workspaces/list` / `save` / `delete` | CRUD mapping lokal di `DBX_PLUGIN_DATA_DIR/workspaces.json` (otomatis strip kutip path) |
+| `dbsync/config/get` / `save` | Baca/tulis `<repo>/.dbsync.json` atomik |
+| `dbsync/state/summary` | Kembalikan `lastSyncedMs` & `objectCount` dari state cache |
+| `dbsync/plan/discovery` | Query daftar database (PG) & schema |
+| `dbsync/plan/fingerprints` | Query `ALL_OBJECTS.LAST_DDL_TIME` (Oracle) / per-type MD5 hashes (PG) |
+| `dbsync/fp/begin` / `push` / `diff` | Stream chunk `<=180 KB` fingerprint server-side, hitung delta & catat `seenBuf` |
+| `dbsync/plan/catalog` | Query catalog batched PG / `ALL_*` + `ALL_SOURCE` Oracle (tanpa `DBMS_METADATA`) |
+| `dbsync/plan/targeted` | Query single-object (`table`, `view`, `index`, `trigger`, `routine`, `sequence`, `type`) untuk event DDL realtime |
+| `dbsync/plan/verifyDrop` / `apply/dropIfMissing` | Verifikasi keberadaan 1 objek (`SELECT 1 ...`) dan hapus file lokal instan saat `DROP` |
+| `dbsync/observation/parse` | Parse event `onHostEvent` UI dengan Go DDL parser, dedup `obs.ID`, & `resolveDefaultSchema` |
+| `dbsync/apply/begin` / `finalize` | Buka/tutup sesi rekonsiliasi & jalankan Safe Delete Guard (+ Mass-Delete Sanity Guard) + flush state 1× |
+| `dbsync/tables/begin` / `push` / `flush` | Stream chunk `<=180 KB` untuk kolom/constraint/comment PG & Oracle lalu rakit & tulis paralel |
+| `dbsync/apply/snapshot` | Parse, normalisasi, hash SHA-256, stamp fingerprint dari `fpBuf`, tulis paralel file berubah saja |
+| `dbsync/fuzzy/search` / `content` | Fuzzy search in-memory multi-token + parallel scan isi `.sql` |
+| `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + `Branch-Env Guard` + timeout repo besar (`120s`–`180s`) |
+| `dbsync/file/read` | Baca file `.sql` relatif yang aman (cap 512 KiB) untuk preview Fuzzy Finder |
+| `dbsync/creds/set` / `status` / `delete` | OS Keyring Windows (`advapi32.dll`), tidak pernah mengembalikan secret |
+| `host/observation` / `host/observation_gap` | Notifikasi dari DBX host; deteksi DDL async via debouncer 400ms |
+
+---
+
+## 4. Schema Konfigurasi `.dbsync.json`
+
+```json
+{
+  "version": 1,
+  "dialect": "postgres",
+  "baseDir": "",
+  "databases": ["oti", "mcgdata"],
+  "databaseSchemas": {
+    "mcgdata": ["mcgdata"],
+    "oti": ["oti"]
+  },
+  "schemas": {
+    "include": [],
+    "exclude": ["pg_catalog", "information_schema", "pg_toast", "pg_temp_*", "pg_toast_temp_*"]
+  },
+  "objects": {
+    "types": ["tables", "views", "materialized_views", "indexes", "triggers", "procedures", "functions", "packages", "package_bodies", "sequences", "types"],
+    "includePatterns": [],
+    "excludePatterns": [],
+    "includeImplicitIndexes": false
+  },
+  "normalization": {
+    "stripTablespace": true,
+    "stripStorage": true,
+    "stripOwner": true,
+    "lineEnding": "lf"
+  },
+  "branchGuards": {
+    "dev": { "blockedBranches": ["main", "master", "prod", "production"] },
+    "staging": { "blockedBranches": ["prod", "production"] }
+  }
+}
+```
+
+- `databaseSchemas[db]` meng-override `schemas.include` untuk database tersebut sehingga dua DB dengan nama schema sama (misal `public` atau `ora_fdw_oti`) dapat dipilih secara independen dan disimpan ke `<db>/<schema>/...` tanpa tabrakan.
+
+---
+
+## 5. Strategi Performa (Teruji pada 29.637 Objek / 50.000+ Kolom)
+
+1. **Byte-size-aware chunking (`MAX_CHUNK_BYTES = 180_000`)** — menjaga semua request bridge UI ↔ sidecar tetap jauh di bawah limit DBX (`Plugin bridge request is too large` & `8 MiB stdio-jsonl`).
+2. **Streaming Table Buffer** — `pg_columns`, `pg_constraints`, `pg_table_comments` di-buffer per chunk di Go sidecar sebelum dirakit menjadi `CREATE TABLE` DDL.
+3. **Auto-pagination (`LIMIT 5000 OFFSET`, maks `40` page = `200.000` row)** — aktif otomatis saat `truncated === true` atau `rows.length >= 5000`.
+4. **Query optimasi PG** — `pg_types` memakai `LEFT JOIN` aggregate (bukan correlated subquery); `pg_indexes` memakai `LEFT JOIN pg_constraint`; eksekusi per-schema dengan timeout `60s`.
+5. **Oracle incremental** — `ALL_OBJECTS.LAST_DDL_TIME` fingerprinting sebelum fetch + bulk `ALL_SOURCE` (hindari N+1 `DBMS_METADATA.GET_DDL()`).
+6. **Parallel file writer (8 goroutines)** + cache `os.MkdirAll` + skip tulis jika hash SHA-256 cocok.
+7. **In-memory state cache (`state.Store.cache`)** — state `14.5 MB` (29.637 objek) tidak di-parse ulang dari disk di setiap chunk.
+8. **UI anti-lag** — lazy `git diff`, render `CHANGES`/`STAGED` dibatasi `250` item pertama (+ tombol filter / `Stage All`), dan fuzzy search in-memory (~20ms pada 10k item).
+
+---
+
+## 6. Status Fase & Roadmap
+
+### Selesai (`v0.1.0` → `v0.1.15`)
+- [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
+- [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
+- [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
+- [x] **Fase 3 (Windows lokal — PostgreSQL & Oracle 11g):**
+  - **PostgreSQL enterprise** (`mcgdata` + `oti` = **29.637 objek**): per-type MD5 delta fingerprinting (`pg_types` `4.499ms -> 114ms`), dual-listener `● Live` realtime auto-sync, commit & push ke Gitea.
+  - **Oracle 11g enterprise** (`MCGDATA` = **16.756 objek**): `ALL_USERS` tanpa `ORACLE_MAINTAINED`, `ROWNUM` pagination, direct `ALL_*` queries tanpa `DBMS_METADATA` (`ORA-31603`), `SYS_C%` & mview container filter di `ora_fingerprints`, realtime auto-sync **`65 ms`**, commit & push ke Gitea.
+- [x] Riwayat perbaikan utama:
+  - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
+  - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
+  - `v0.1.7`: Fix `pg_types` (`relkind = 'c'`), compact state JSON, **server-side per-type PG MD5 fingerprinting**, streaming `dbsync/fp/*`, targeted `table`/`index`/`sequence`/`type` & verified `DROP`, dual-listener `onHostEvent` + `realtimeQueue` + badge `● Live`.
+  - `v0.1.8`: Fix plural canonical `ObjectType` pada `pg_fp_*` + `normalizePGObjectType`, **Mass-Delete Sanity Guard**, `resolveDefaultSchema` untuk DDL tanpa prefix schema.
+  - `v0.1.9`: Fix popup modal tertutup saat drag-select / copy-paste (`SettingsModal` non-backdrop close, `backdropMouseDown` guard di `ConfirmDialog` & `FuzzyFinder`).
+  - `v0.1.10`: Fix Oracle 11g `ALL_USERS` (hapus `ORACLE_MAINTAINED`), paginasi Oracle `ROWNUM`, `verifyDrop` Oracle, fallback batched catalog `>200` objek.
+  - `v0.1.11`: Ganti `DBMS_METADATA.GET_DDL` dengan query `ALL_*` langsung (`ora_columns`, `ora_constraints`, `ora_table_comments`, `ora_views`, `ora_matviews`, `ora_indexes`, `ora_sequences`).
+  - `v0.1.12`: Fallback single `databaseSchemas` entry saat `obs.Database` kosong (Oracle), naikkan timeout Git (`120s`–`180s`) & log error Git ke Logs drawer.
+  - `v0.1.13`: Filter `SYS_C%%` & container table `ALL_MVIEWS` pada `ora_fingerprints`, log `"Queued DDL while sync is running"`.
+  - `v0.1.14`: Normalisasi `obs.Database` Oracle ke `ws.DefaultDatabase` (cegah duplikat key `mcgpri` vs `mcgdata`).
+  - `v0.1.15`: **Virtual scrolling** penuh di `CHANGES`/`STAGED` (`App.svelte`) & `FuzzyFinder.svelte`, spinner + `gitBusyLabel` progress bar untuk operasi Git repo besar, pembersihan duplikat lokal & stale `mcgpri.*`, update dokumentasi & `git init` source plugin.
+
+### Roadmap Berikutnya
+1. **Direct Driver Fallback (Opsional):**
+   - Tambah `pgx/v5` & pure-Go `go-ora/v2` di Go sidecar (memakai `internal/creds` OS Keyring) untuk background polling saat tab plugin tertutup.
+2. **Fase 4 — 2-Way Sync (Local Git → DB Deploy):**
+   - Deteksi drift arah balik (file lokal berbeda dari DB), preview SQL migration/alter/create-or-replace, konfirmasi in-page + eksekusi aman ke DB target.
+3. **Distribusi Cross-Platform & `dbx-store`:**
+   - Build matrix Windows/macOS/Linux (`.github/workflows/plugin-release.yml`), Ed25519 signing, dan metadata `.dbx-store.json` lengkap (termasuk macOS/Linux keyring di `keyring_other.go`).
