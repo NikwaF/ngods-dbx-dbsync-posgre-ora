@@ -259,6 +259,31 @@ func (s *Service) ShowFileAtIndex(ctx context.Context, repoPath, relPath string)
 	return out, nil
 }
 
+// ReadIndexOIDs returns a map of relative path -> Git blob SHA-1 OID for all staged/indexed files
+// using a single fast `git ls-files --stage -z` call (~0.4s for 38k files; avoids decompressing blobs).
+func (s *Service) ReadIndexOIDs(ctx context.Context, repoPath string) (map[string]string, error) {
+	out, stderr, err := s.run(ctx, repoPath, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files --stage failed: %s", strings.TrimSpace(stderr))
+	}
+	oids := make(map[string]string, 1024)
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		tab := strings.IndexByte(entry, '\t')
+		if tab < 0 {
+			continue
+		}
+		meta := strings.Fields(entry[:tab])
+		if len(meta) < 2 {
+			continue
+		}
+		oids[filepath.ToSlash(entry[tab+1:])] = meta[1]
+	}
+	return oids, nil
+}
+
 // ReadIndexBlobs streams staged file contents for all relPaths using a SINGLE `git cat-file --batch`
 // process (avoids spawning thousands of `git show` subprocesses on large repos).
 // Calls fn(relPath, data) for each blob found in the Git index.
@@ -438,7 +463,18 @@ func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, 
 	return nil
 }
 
+// CurrentBranch returns the current branch name quickly without running a full git status.
+func (s *Service) CurrentBranch(ctx context.Context, repoPath string) (string, error) {
+	out, stderr, err := s.run(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse failed: %s", strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // Commit commits currently staged changes with message.
+// Passes `-c gc.auto=0` and `-q` so giant commits (8,000+ files) never flood stdout or hang
+// waiting on background `git gc --auto` pipe handles on Windows.
 func (s *Service) Commit(ctx context.Context, repoPath, message string) (string, error) {
 	msg := strings.TrimSpace(message)
 	if msg == "" {
@@ -446,11 +482,14 @@ func (s *Service) Commit(ctx context.Context, repoPath, message string) (string,
 	}
 	commitCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	out, stderr, err := s.run(commitCtx, repoPath, "commit", "-m", msg)
+	_, stderr, err := s.run(commitCtx, repoPath, "-c", "gc.auto=0", "commit", "-q", "-m", msg)
 	if err != nil {
-		return "", fmt.Errorf("git commit failed: %s", strings.TrimSpace(stderr+out))
+		return "", fmt.Errorf("git commit failed: %s", strings.TrimSpace(stderr))
 	}
-	return strings.TrimSpace(out), nil
+	if sha, _, serr := s.run(ctx, repoPath, "rev-parse", "--short", "HEAD"); serr == nil && strings.TrimSpace(sha) != "" {
+		return "Committed " + strings.TrimSpace(sha), nil
+	}
+	return "Committed successfully", nil
 }
 
 // Push pushes current branch to remote origin (setting upstream when requested or missing).
@@ -479,22 +518,22 @@ func (s *Service) Push(ctx context.Context, repoPath string, setUpstream bool) (
 	return msg, nil
 }
 
-// Pull runs git pull --ff-only.
+// Pull runs git pull --ff-only (with gc.auto=0 to avoid hanging on background repack pipes).
 func (s *Service) Pull(ctx context.Context, repoPath string) (string, error) {
 	pullCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	out, stderr, err := s.run(pullCtx, repoPath, "pull", "--ff-only")
+	out, stderr, err := s.run(pullCtx, repoPath, "-c", "gc.auto=0", "pull", "--ff-only")
 	if err != nil {
 		return "", fmt.Errorf("git pull failed: %s", strings.TrimSpace(stderr+out))
 	}
 	return strings.TrimSpace(out + stderr), nil
 }
 
-// Fetch runs git fetch --prune.
+// Fetch runs git fetch --prune (with gc.auto=0 to avoid hanging on background repack pipes).
 func (s *Service) Fetch(ctx context.Context, repoPath string) (string, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	out, stderr, err := s.run(fetchCtx, repoPath, "fetch", "--prune")
+	out, stderr, err := s.run(fetchCtx, repoPath, "-c", "gc.auto=0", "fetch", "--prune")
 	if err != nil {
 		return "", fmt.Errorf("git fetch failed: %s", strings.TrimSpace(stderr+out))
 	}

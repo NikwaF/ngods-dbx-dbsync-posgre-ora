@@ -35,8 +35,9 @@ type WorkspaceState struct {
 // Stored separately in DBX_PLUGIN_DATA_DIR/attribution/ so large workspace state JSON stays lean.
 type ExternalEntry struct {
 	RelativePath string `json:"relativePath"`
-	Hash         string `json:"hash,omitempty"`    // SHA-256 LF-normalized hash written by Sync Now
-	Deleted      bool   `json:"deleted,omitempty"` // true when Sync Now deleted the file
+	Hash         string `json:"hash,omitempty"`        // SHA-256 LF-normalized hash written by Sync Now
+	GitBlobSHA1  string `json:"gitBlobSha1,omitempty"` // Git blob SHA-1 OID of LF-normalized content for instant ls-files --stage checks
+	Deleted      bool   `json:"deleted,omitempty"`     // true when Sync Now deleted the file
 	ObjectKey    string `json:"objectKey,omitempty"`
 	UpdatedAtMs  int64  `json:"updatedAtMs"`
 }

@@ -1,9 +1,11 @@
 package ddl
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/ngods/dbsync-dbx/internal/config"
@@ -80,4 +82,16 @@ func HashDDL(content string) string {
 	lf := strings.ReplaceAll(content, "\r\n", "\n")
 	sum := sha256.Sum256([]byte(lf))
 	return hex.EncodeToString(sum[:])
+}
+
+// GitBlobSHA1 computes the exact Git object blob SHA-1 OID over LF-normalized content
+// so staged attribution can compare against `git ls-files --stage -z` in milliseconds.
+func GitBlobSHA1(content string) string {
+	lf := strings.ReplaceAll(content, "\r\n", "\n")
+	h := sha1.New()
+	h.Write([]byte("blob "))
+	h.Write([]byte(strconv.Itoa(len(lf))))
+	h.Write([]byte{0})
+	h.Write([]byte(lf))
+	return hex.EncodeToString(h.Sum(nil))
 }

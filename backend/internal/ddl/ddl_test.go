@@ -145,6 +145,14 @@ func TestNormalizeDDLPostgresAndOracle(t *testing.T) {
 	if strings.Contains(procOut, "EDITIONABLE") {
 		t.Fatalf("EDITIONABLE should be normalized: %q", procOut)
 	}
+
+	// GitBlobSHA1 must normalize CRLF/LF identically.
+	if GitBlobSHA1("SELECT 1;\r\n") != GitBlobSHA1("SELECT 1;\n") {
+		t.Fatalf("GitBlobSHA1 should normalize CRLF and LF identically")
+	}
+	if len(GitBlobSHA1("SELECT 1;\n")) != 40 {
+		t.Fatalf("expected 40-char SHA-1 hex OID")
+	}
 }
 
 func TestRelativePath(t *testing.T) {

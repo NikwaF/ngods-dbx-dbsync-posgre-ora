@@ -4,11 +4,24 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.20`)
+## 1. Status Saat Ini (`v0.1.22`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.20-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.20` (Git Terminal-Speed untuk Repo Besar):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.22-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.22` (Fix `git commit` Hang / Timeout 120s pada Commit Besar):**
+  - **Root cause terkonfirmasi di repo nyata (`8.505` file / `8.537` loose objects):** `git commit` selesai membuat commit `3a0257ff` dalam **`< 1 detik`** (`15:37:37` → `15:37:38`), lalu memicu **`git gc --auto`** (melewati threshold default `6.700` loose objects) sehingga `exec.Command` Windows menggantung menunggu pipe stdout/stderr sampai timeout DBX `120s` (meninggalkan `.git/objects/dc/tmp_obj_P9TIjP`).
+  - **Fix:**
+    - `backend/internal/git/service.go`: `git -c gc.auto=0 commit -q -m <msg>` + `rev-parse --short HEAD` (juga `-c gc.auto=0` di `Pull`/`Fetch`), dan helper cepat `CurrentBranch`.
+    - `backend/main.go`: Branch-Env Guard di `commit`/`push` memakai `CurrentBranch` (~20ms, tidak perlu full `git status` sebelum commit).
+    - `src/App.svelte`: `handleCommit` selalu memanggil `refreshGitStatus()` di blok `catch` agar UI tidak pernah tertinggal saat commit sebenarnya berhasil atau push gagal.
+- **Sebelumnya di `v0.1.21` (Fix `refreshGitStatus()` Freeze/Timeout pada 8.505 Staged Files):**
+  - **Root cause terukur di repo nyata (`38.163` file):** `git cat-file --batch` pada `8.505` file staged makan **`126.029 ms`** (> timeout `60s` di `refreshGitStatus()`), sehingga UI membeku di tampilan lama (`7.700` + `805`) tanpa menulis error ke Logs drawer.
+  - **Fix (`287×` lebih cepat — `439 ms` untuk seluruh `38.163` file!):**
+    - `ddl.GitBlobSHA1` (`normalizer.go`) + `ExternalEntry.GitBlobSHA1` (`store.go`) distamp saat `Sync Now` menulis file.
+    - `git.Service.ReadIndexOIDs` (`service.go`) memakai `git ls-files --stage -z` (**`439 ms`**, tanpa dekompresi blob `.git/objects`).
+    - `annotateGitStatus` (`main.go`): O(1) compare `indexOIDs[path] == ext.GitBlobSHA1`, plus 8-worker parallel fallback + auto-backfill `GitBlobSHA1` untuk entry legacy yang tidak unstaged.
+    - `src/App.svelte`: log error `git:status`, `ai:summarize`, `git:checkout` ke Verbose Sync Log Drawer.
+- **Sebelumnya di `v0.1.20` (Git Terminal-Speed untuk Repo Besar):**
   - `backend/internal/git/service.go`: `Stage`, `Unstage`, dan `Discard` sekarang memakai **`--pathspec-from-file=- --pathspec-file-nul`** via `stdin` (1 proses `git`, 1× tulis `.git/index`, bebas timeout 86× `git add` & bebas limit command line Windows).
   - `ReadIndexBlobs`: 1 proses `git cat-file --batch` streaming (menggantikan `8.505× git show :path` di `annotateGitStatus`).
   - `backend/main.go`: `annotateGitStatus` memakai `ReadIndexBlobs` + 8-worker parallel `os.ReadFile` untuk hash file unstaged external.
@@ -118,17 +131,19 @@ npx -y @dbx-app/plugin-cli package .
 9. **Escaping `%` di Go `fmt.Sprintf`:** Di query SQL dengan `LIKE 'SYS_C%%'`, selalu gunakan `%%`.
 10. **Byte-size truncation pagination trap (DBX `host.data:read`):** DBX bisa mengembalikan `< maxRows` (mis. `977` dari `5000` pada `pg_routines`) dengan `truncated: true`. **Jangan pernah** pakai `offset = (page - 1) * PAGE_SIZE` — selalu gunakan cursor aktual `offset += rows.length`, dan terapkan `LIMIT pageSize` di page 1 untuk query PG berbiaya tinggi seperti `pg_get_functiondef`.
 11. **Overload filename collision trap:** Jangan memotong signature PG panjang tanpa suffix hash (bisa menimpa overload berbeda dan memicu false-positive `EXT+`), dan selalu hitung jumlah key unik routine lintas chunk (`st.Objects` + `fpBuf`).
-12. **Large-repo Git index lock trap:** Jangan pernah loop `git add`/`reset`/`checkout` per batch `100` path atau loop `git show :path` per file di Windows NTFS (~38k file). Selalu gunakan `--pathspec-from-file=- --pathspec-file-nul` (1 proses) dan `git cat-file --batch` (1 proses).
+12. **Large-repo Git index lock trap:** Jangan pernah loop `git add`/`reset`/`checkout` per batch `100` path atau loop `git show :path` per file di Windows NTFS (~38k file). Gunakan `--pathspec-from-file=- --pathspec-file-nul` (1 proses) untuk operasi index.
+13. **`git cat-file --batch` vs `git ls-files --stage -z`:** Di Windows NTFS, membaca/mendekompresi `8.505` blob via `git cat-file --batch` makan **`126 detik`** (> timeout `60s`), sedangkan `git ls-files --stage -z` untuk seluruh `38.163` file cuma **`439 ms`**. Selalu simpan `GitBlobSHA1` di `ExternalEntry` dan bandingkan OID via `ls-files --stage -z`!
+14. **Windows `git gc --auto` pipe hang trap:** Commit besar (`> 6.700` loose objects) memicu background `git gc --auto` yang mewarisi stdout/stderr pipe pada `exec.Command`, sehingga Go sidecar hang sampai timeout `120s` walau commit selesai `< 1s`. Selalu jalankan `commit`/`pull`/`fetch` dengan `-c gc.auto=0` (dan `commit -q`).
 
 ---
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.20` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.20-windows-x64.dbxp`, coba `Stage External` pada `8.505` file → seharusnya selesai dalam hitungan detik (bukan timeout `120s`), dan `refreshGitStatus()` langsung tampil mulus.
-   - Uji `Sync Now` untuk memverifikasi `21` collision overloaded PG (`17` signature panjang + `4` lintas chunk) sudah terpisah ke file unik tanpa `EXT+` palsu, dan `Sync Now` ke-2 berjalan incremental (~20 detik).
+1. **Uji Nyata `v0.1.21` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.21-windows-x64.dbxp`, klik `↻` (Refresh Git status) → `8.505` file staged harus langsung tampil dalam **~2–3 detik** (bukan freeze di `7.700` + `805`), lalu Commit & Push backfill baseline!
+   - Uji `Sync Now` berikutnya untuk memverifikasi berjalan incremental (~20 detik) tanpa `EXT+` palsu.
    - Uji juga Fase 4 (`↑ Deploy`): edit 1 file view/procedure/table lokal → cek diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.20` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.21` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

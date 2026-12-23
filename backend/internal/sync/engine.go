@@ -718,6 +718,7 @@ func (e *Engine) ApplySnapshotWithOrigin(
 			attr.External[relPath] = state.ExternalEntry{
 				RelativePath: relPath,
 				Hash:         hash,
+				GitBlobSHA1:  ddl.GitBlobSHA1(normDDL),
 				Deleted:      false,
 				ObjectKey:    key,
 				UpdatedAtMs:  nowMs,

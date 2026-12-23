@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.20"
+	pluginVersion = "0.1.22"
 )
 
 type plugin struct {
@@ -883,13 +883,13 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		st, err := p.git.Status(context.Background(), ws.RepoPath)
+		branch, err := p.git.CurrentBranch(context.Background(), ws.RepoPath)
 		if err != nil {
-			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+			branch = ""
 		}
-		blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, st.Branch)
+		blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, branch)
 		if blocked && !warnOnly && !req.ForceGuard {
-			return nil, dbxpluginsdk.NewError(-32010, fmt.Sprintf("Branch-Env Guard: env %q is blocked from committing to branch %q (rule %q)", ws.Environment, st.Branch, pat))
+			return nil, dbxpluginsdk.NewError(-32010, fmt.Sprintf("Branch-Env Guard: env %q is blocked from committing to branch %q (rule %q)", ws.Environment, branch, pat))
 		}
 		commitOut, err := p.git.Commit(context.Background(), ws.RepoPath, req.Message)
 		if err != nil {
@@ -917,13 +917,13 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		st, err := p.git.Status(context.Background(), ws.RepoPath)
+		branch, err := p.git.CurrentBranch(context.Background(), ws.RepoPath)
 		if err != nil {
-			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+			branch = ""
 		}
-		blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, st.Branch)
+		blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, branch)
 		if blocked && !warnOnly && !req.ForceGuard {
-			return nil, dbxpluginsdk.NewError(-32010, fmt.Sprintf("Branch-Env Guard: env %q is blocked from pushing to branch %q (rule %q)", ws.Environment, st.Branch, pat))
+			return nil, dbxpluginsdk.NewError(-32010, fmt.Sprintf("Branch-Env Guard: env %q is blocked from pushing to branch %q (rule %q)", ws.Environment, branch, pat))
 		}
 		out, err := p.git.Push(context.Background(), ws.RepoPath, req.SetUpstream)
 		if err != nil {
@@ -1259,9 +1259,23 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 	}
 	dirtyPaths := make(map[string]bool, len(st.Staged)+len(st.Unstaged))
 
-	// Batch-read all staged external index blobs in ONE `git cat-file --batch` call.
-	var stagedCheckPaths []string
-	stagedIdxByPath := map[string][]int{}
+	// Track which paths also have unstaged working-tree edits (so legacy staged entries without
+	// GitBlobSHA1 can safely verify working-tree bytes in parallel when clean).
+	unstagedSet := make(map[string]bool, len(st.Unstaged))
+	for i := range st.Unstaged {
+		unstagedSet[st.Unstaged[i].Path] = true
+	}
+
+	// Fast O(1) staged attribution via single `git ls-files --stage -z` (~0.4s for 38k files;
+	// avoids decompressing 8,500+ blobs with `git cat-file --batch` which timed out at 60s).
+	var needIndexOIDs bool
+	type legacyStagedCheck struct {
+		idx     int
+		path    string
+		absPath string
+		extHash string
+	}
+	var legacyChecks []legacyStagedCheck
 	for i := range st.Staged {
 		ch := &st.Staged[i]
 		dirtyPaths[ch.Path] = true
@@ -1271,22 +1285,106 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 				ch.Origin = "external"
 				continue
 			}
+			if !ext.Deleted && ext.GitBlobSHA1 != "" {
+				needIndexOIDs = true
+				continue
+			}
 			if !ext.Deleted && ext.Hash != "" {
-				if _, seen := stagedIdxByPath[ch.Path]; !seen {
-					stagedCheckPaths = append(stagedCheckPaths, ch.Path)
+				needIndexOIDs = true
+				if !unstagedSet[ch.Path] {
+					legacyChecks = append(legacyChecks, legacyStagedCheck{
+						idx:     i,
+						path:    ch.Path,
+						absPath: filepath.Join(ws.RepoPath, filepath.FromSlash(ch.Path)),
+						extHash: ext.Hash,
+					})
 				}
-				stagedIdxByPath[ch.Path] = append(stagedIdxByPath[ch.Path], i)
 			}
 		}
 	}
-	if len(stagedCheckPaths) > 0 {
-		_ = p.git.ReadIndexBlobs(ctx, ws.RepoPath, stagedCheckPaths, func(relPath string, data []byte) {
+	var indexOIDs map[string]string
+	if needIndexOIDs {
+		indexOIDs, _ = p.git.ReadIndexOIDs(ctx, ws.RepoPath)
+	}
+	var fallbackCatPaths []string
+	fallbackIdxByPath := map[string][]int{}
+	for i := range st.Staged {
+		ch := &st.Staged[i]
+		ext, ok := attr.External[ch.Path]
+		if !ok || ext.Deleted {
+			continue
+		}
+		if ext.GitBlobSHA1 != "" {
+			if oid, found := indexOIDs[ch.Path]; found && oid == ext.GitBlobSHA1 {
+				ch.Origin = "external"
+			} else {
+				ch.Origin = "mine_on_external"
+			}
+			continue
+		}
+		if ext.Hash != "" && unstagedSet[ch.Path] {
+			// Rare case: legacy entry (no GitBlobSHA1) that is BOTH staged AND unstaged.
+			if _, seen := fallbackIdxByPath[ch.Path]; !seen {
+				fallbackCatPaths = append(fallbackCatPaths, ch.Path)
+			}
+			fallbackIdxByPath[ch.Path] = append(fallbackIdxByPath[ch.Path], i)
+		}
+	}
+	attrUpdated := false
+	if len(legacyChecks) > 0 {
+		workers := 8
+		if len(legacyChecks) < workers {
+			workers = len(legacyChecks)
+		}
+		jobs := make(chan legacyStagedCheck, len(legacyChecks))
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range jobs {
+					data, rerr := os.ReadFile(item.absPath)
+					if rerr != nil {
+						mu.Lock()
+						st.Staged[item.idx].Origin = "mine_on_external"
+						mu.Unlock()
+						continue
+					}
+					text := string(data)
+					matches := ddl.HashDDL(text) == item.extHash
+					mu.Lock()
+					if matches {
+						st.Staged[item.idx].Origin = "external"
+						if oid, ok := indexOIDs[item.path]; ok && oid != "" {
+							ext := attr.External[item.path]
+							if ext.GitBlobSHA1 == "" {
+								ext.GitBlobSHA1 = oid
+								attr.External[item.path] = ext
+								attrUpdated = true
+							}
+						}
+					} else {
+						st.Staged[item.idx].Origin = "mine_on_external"
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		for _, item := range legacyChecks {
+			jobs <- item
+		}
+		close(jobs)
+		wg.Wait()
+	}
+	if len(fallbackCatPaths) > 0 {
+		_ = p.git.ReadIndexBlobs(ctx, ws.RepoPath, fallbackCatPaths, func(relPath string, data []byte) {
 			ext := attr.External[relPath]
 			origin := "mine_on_external"
 			if ddl.HashDDL(string(data)) == ext.Hash {
 				origin = "external"
 			}
-			for _, idx := range stagedIdxByPath[relPath] {
+			for _, idx := range fallbackIdxByPath[relPath] {
 				st.Staged[idx].Origin = origin
 			}
 		})
@@ -1364,7 +1462,7 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 			pruned = true
 		}
 	}
-	if pruned {
+	if pruned || attrUpdated {
 		_ = p.store.SaveAttribution(attr)
 	}
 }

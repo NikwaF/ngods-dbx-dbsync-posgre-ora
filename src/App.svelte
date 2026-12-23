@@ -408,6 +408,7 @@
         commitMessage = res.suggestedCommit;
       }
     } catch (e) {
+      appendLog({ level: "err", scope: "git:status", message: String(e) });
       showToast(String(e), "err");
     } finally {
       if (showBusy) {
@@ -764,6 +765,8 @@
       });
       logOpen = true;
       showToast(String(e), "err");
+      // Always refresh status on error (e.g. if commit succeeded before timeout or push failed).
+      await refreshGitStatus();
     } finally {
       gitBusy = false;
       gitBusyLabel = "";
@@ -797,6 +800,7 @@
         showToast("Generated commit message with DBX AI");
       }
     } catch (e) {
+      appendLog({ level: "err", scope: "ai:summarize", message: String(e) });
       showToast(String(e), "err");
     } finally {
       gitBusy = false;
@@ -831,6 +835,7 @@
       showToast(`Switched to branch ${branch.trim()}`);
       await refreshGitStatus();
     } catch (e) {
+      appendLog({ level: "err", scope: "git:checkout", message: String(e) });
       showToast(String(e), "err");
     } finally {
       gitBusy = false;

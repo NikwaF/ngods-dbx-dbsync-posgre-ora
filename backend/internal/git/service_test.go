@@ -160,6 +160,15 @@ func TestPathspecSingleProcessAndReadIndexBlobs(t *testing.T) {
 		t.Fatalf("unexpected ReadIndexBlobs result: %+v", got)
 	}
 
+	// ReadIndexOIDs via single `git ls-files --stage -z` matches staged blobs instantly.
+	oids, err := svc.ReadIndexOIDs(ctx, repo)
+	if err != nil {
+		t.Fatalf("ReadIndexOIDs failed: %v", err)
+	}
+	if oids[relA] == "" || oids[relB] == "" || oids[relA] == oids[relB] {
+		t.Fatalf("unexpected ReadIndexOIDs result: %+v", oids)
+	}
+
 	// Unstage single path via pathspec-from-file (works even before initial commit).
 	if err := svc.Unstage(ctx, repo, []string{relB}); err != nil {
 		t.Fatalf("Unstage failed: %v", err)
