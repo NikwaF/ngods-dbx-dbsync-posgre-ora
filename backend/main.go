@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.22"
+	pluginVersion = "0.1.23"
 )
 
 type plugin struct {
@@ -55,12 +55,14 @@ func newPlugin() (*plugin, error) {
 	p := &plugin{store: store, git: gitpkg.NewService(), seenObs: map[uint64]struct{}{}}
 	p.engine = dbsync.NewEngine(store, p.onDebouncedDDL)
 
-	// Warm fuzzy indexes from persisted state on startup.
-	if workspaces, err := store.ListWorkspaces(); err == nil {
-		for _, ws := range workspaces {
-			_, _ = p.engine.RebuildIndex(ws.ID)
+	// Warm fuzzy indexes from persisted state asynchronously so sidecar cold-start is instant (<10ms).
+	go func() {
+		if workspaces, err := store.ListWorkspaces(); err == nil {
+			for _, ws := range workspaces {
+				_, _ = p.engine.RebuildIndex(ws.ID)
+			}
 		}
-	}
+	}()
 	return p, nil
 }
 
@@ -603,15 +605,22 @@ func (p *plugin) Handle(
 		var req struct {
 			WorkspaceID string `json:"workspaceId"`
 			Query       string `json:"query"`
+			TypeFilter  string `json:"typeFilter"`
 			Limit       int    `json:"limit"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
 			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
 		}
-		matches := p.engine.IndexFor(req.WorkspaceID).Search(req.Query, req.Limit)
+		idx := p.engine.IndexFor(req.WorkspaceID)
+		if idx.Size() == 0 {
+			_, _ = p.engine.RebuildIndex(req.WorkspaceID)
+			idx = p.engine.IndexFor(req.WorkspaceID)
+		}
+		matches := idx.SearchFiltered(req.Query, req.TypeFilter, req.Limit)
 		return map[string]any{
-			"matches":   matches,
-			"totalSize": p.engine.IndexFor(req.WorkspaceID).Size(),
+			"matches":    matches,
+			"totalSize":  idx.Size(),
+			"typeCounts": idx.TypeCounts(),
 		}, nil
 
 	case "dbsync/fuzzy/content":
@@ -1266,9 +1275,9 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 		unstagedSet[st.Unstaged[i].Path] = true
 	}
 
-	// Fast O(1) staged attribution via single `git ls-files --stage -z` (~0.4s for 38k files;
-	// avoids decompressing 8,500+ blobs with `git cat-file --batch` which timed out at 60s).
-	var needIndexOIDs bool
+	// Fast O(1) staged attribution via scoped/full `git ls-files --stage -z` (~15ms for <=60 files,
+	// ~0.4s for 38k files; avoids decompressing blobs with `git cat-file --batch`).
+	var indexOIDPaths []string
 	type legacyStagedCheck struct {
 		idx     int
 		path    string
@@ -1286,11 +1295,11 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 				continue
 			}
 			if !ext.Deleted && ext.GitBlobSHA1 != "" {
-				needIndexOIDs = true
+				indexOIDPaths = append(indexOIDPaths, ch.Path)
 				continue
 			}
 			if !ext.Deleted && ext.Hash != "" {
-				needIndexOIDs = true
+				indexOIDPaths = append(indexOIDPaths, ch.Path)
 				if !unstagedSet[ch.Path] {
 					legacyChecks = append(legacyChecks, legacyStagedCheck{
 						idx:     i,
@@ -1303,8 +1312,8 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 		}
 	}
 	var indexOIDs map[string]string
-	if needIndexOIDs {
-		indexOIDs, _ = p.git.ReadIndexOIDs(ctx, ws.RepoPath)
+	if len(indexOIDPaths) > 0 {
+		indexOIDs, _ = p.git.ReadIndexOIDsForPaths(ctx, ws.RepoPath, indexOIDPaths)
 	}
 	var fallbackCatPaths []string
 	fallbackIdxByPath := map[string][]int{}

@@ -66,12 +66,30 @@ func (idx *Index) Size() int {
 	return len(idx.items)
 }
 
+// TypeCounts returns counts per object type in the index.
+func (idx *Index) TypeCounts() map[string]int {
+	idx.mu.RLock()
+	items := idx.items
+	idx.mu.RUnlock()
+	counts := make(map[string]int, 12)
+	for _, it := range items {
+		counts[it.Type]++
+	}
+	return counts
+}
+
 // Search performs multi-token fzf-style subsequence fuzzy matching.
 // Example: "hr pro emp" matches "hr/procedures/sp_promote_emp.sql".
 func (idx *Index) Search(query string, limit int) []Match {
+	return idx.SearchFiltered(query, "", limit)
+}
+
+// SearchFiltered performs multi-token fuzzy matching optionally scoped to a single object type.
+func (idx *Index) SearchFiltered(query string, typeFilter string, limit int) []Match {
 	if limit <= 0 {
 		limit = 50
 	}
+	tf := strings.ToLower(strings.TrimSpace(typeFilter))
 	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
 
 	idx.mu.RLock()
@@ -79,19 +97,24 @@ func (idx *Index) Search(query string, limit int) []Match {
 	idx.mu.RUnlock()
 
 	if len(tokens) == 0 {
-		n := len(items)
-		if n > limit {
-			n = limit
-		}
-		out := make([]Match, n)
-		for i := 0; i < n; i++ {
-			out[i] = Match{Item: items[i], Score: 0}
+		out := make([]Match, 0, min(len(items), limit))
+		for _, it := range items {
+			if tf != "" && strings.ToLower(it.Type) != tf {
+				continue
+			}
+			out = append(out, Match{Item: it, Score: 0})
+			if len(out) >= limit {
+				break
+			}
 		}
 		return out
 	}
 
 	results := make([]Match, 0, min(len(items), limit*4))
 	for _, it := range items {
+		if tf != "" && strings.ToLower(it.Type) != tf {
+			continue
+		}
 		score, positions, ok := scoreTokens(it.lowerAll, tokens)
 		if !ok {
 			continue

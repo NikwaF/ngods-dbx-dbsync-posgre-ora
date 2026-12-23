@@ -3,7 +3,7 @@
   "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "v0.1.22: Prevent git commit/pull/fetch from hanging on Windows background gc.auto pipe handles (-c gc.auto=0, commit -q, fast rev-parse branch guard, and auto-refresh on commit error), instant staged attribution via git ls-files --stage -z + stored GitBlobSHA1, single-process --pathspec-from-file=- --pathspec-file-nul for Stage/Unstage/Discard, Changeset Attribution, PostgreSQL cursor pagination fix, overloaded routine collision fix, and Phase 4 2-Way Drift Detection & Deploy Preview.",
+  "releaseNotes": "v0.1.23: Major UX & Speed Overhaul — crisp Light/Dark DBX theme-aware UI with unified SVG icons, single-row topbar, resizable split pane, filename-first Flat/Grouped changes list, optimistic instant Stage/Unstage queue, full keyboard-first navigation (↑↓/jk, Space, /, r, Ctrl+Enter) & multi-select, virtualized SQL syntax-highlighted Unified/Side-by-Side DiffViewer with hunk nav & header actions, Command-Palette FuzzyFinder with object-type chips & live SQL preview, 3-tab SettingsModal, virtualized highlighted DeployModal, parallelized Git status + scoped ls-files, async startup warm-up, and 3-worker concurrent PG Sync Now.",
   "tags": [
     "git",
     "schema",

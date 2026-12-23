@@ -143,7 +143,7 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.22`)
+### Selesai (`v0.1.0` → `v0.1.23`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -159,7 +159,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.22`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.23`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -179,6 +179,11 @@ DBX Desktop (Host)
   - `v0.1.20`: **Git terminal-speed (`Stage`/`Unstage`/`Discard`/`annotateGitStatus`)**: ganti loop batch `100` path (`86` proses `git add` -> timeout `120s`) dengan **1 proses tunggal** `--pathspec-from-file=- --pathspec-file-nul` via `stdin` (1× tulis `.git/index`, bebas limit command-line Windows), ganti loop `git show :path` di `annotateGitStatus` dengan **1 proses `git cat-file --batch`** streaming + 8-worker parallel disk hash untuk unstaged external, dan shortcut `git add -A` di UI saat semua unstaged berada di 1 grup yang sama.
   - `v0.1.21`: **Fix `refreshGitStatus()` timeout 60s pada `8.505` file staged (`cat-file --batch` `126s` → `ls-files --stage -z` `0,44s`!)**: simpan `GitBlobSHA1` di `ExternalEntry` saat `Sync Now` menulis file (`ddl.GitBlobSHA1`), ganti pengecekan utama staged attribution menjadi O(1) compare `git ls-files --stage -z` (`439 ms` untuk 38.163 file!), backfill `GitBlobSHA1` otomatis untuk legacy entries via 8-worker parallel working-tree check, dan catat error `git:status` ke Verbose Sync Log Drawer.
   - `v0.1.22`: **Fix `git commit` timeout 120s pada repo besar (`gc.auto` pipe hang Windows)**: commit `8.505` file sebenarnya selesai `< 1s`, tetapi memicu `git gc --auto` (threshold `6.700` loose objects) sehingga child process mewarisi pipe stdout/stderr dan menggantung hingga timeout DBX `120s`. Gunakan `-c gc.auto=0 commit -q` + `rev-parse --short HEAD` (juga `-c gc.auto=0` di `pull`/`fetch`), gunakan `CurrentBranch` (`rev-parse --abbrev-ref HEAD`) untuk Branch-Env Guard sebelum commit/push, dan panggil `refreshGitStatus()` otomatis saat `handleCommit` error.
+  - `v0.1.23`: **Major UX & Speed Overhaul (Anti-Slop, Sat-Set, Anti-Lemot)**:
+    - **Design System & Visual (`theme.css`, `Icon.svelte`, `sqlHighlight.ts`, `pathUtils.ts`):** Theme-aware Light & Dark DBX tokens, 100% SVG icons seragam (buang emoji/unicode soup), header 1 baris tenang tanpa wrap, inline progress bar tipis (Log Drawer jadi opt-in, tidak lagi auto-popup saat Sync Now), floating toast non-shifting.
+    - **Source Control Sat-Set (`App.svelte`):** Resizable split pane (persisted), daftar file **nama-objek dulu** + toggle **Flat / Grouped (per schema·type)** dengan stage/unstage per grup, auto-collapse `EXTERNAL DB` (>20 file) dengan quick actions di header, **Optimistic Stage/Unstage queue** (`<1ms` tanpa lock UI + debounced reconcile), **Keyboard-first** (`↑↓`/`j`/`k`, `Space`/`s`, `/`, `r`, `Ctrl+Enter`/`Ctrl+Shift+Enter`) & **Multi-select** (`Shift`/`Ctrl`+Click), serta in-memory workspace status cache (pindah workspace 0ms).
+    - **DiffViewer & Modals:** `DiffViewer.svelte` virtualized 60fps + SQL syntax highlighting + toggle **Unified / Side-by-Side** + Prev/Next hunk + Copy/Stage/Discard di header; `FuzzyFinder.svelte` command palette dengan filter chip tipe objek (`typeCounts` backend) + request seq guard + live SQL preview pane (`Ctrl+C` copy); `DeployModal.svelte` virtualized + highlighted SQL preview + auto-debounced generate; `SettingsModal.svelte` 3-tab rapi (`Repository & Git`, `DB Scope & Filters`, `Sync & Guards`).
+    - **Backend & Sync Speed:** `git.Service.Status` dipangkas dari 4 proses serial → 2 paralel (`status` + `remote`, deteksi `IsRepo`/`HasHEAD` dari porcelain), `ReadIndexOIDsForPaths` scoped `ls-files --stage` (`<=60` path ~15ms vs ~440ms), async fuzzy index warm-up saat sidecar startup (`<10ms` cold-start), serta `Sync Now` skip `pg_databases` discovery + bounded concurrency 3 query PG paralel + pipelined sidecar writes.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
@@ -207,6 +212,6 @@ DBX Desktop (Host)
    - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
 
 ### Roadmap Berikutnya (Opsional)
-1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.22` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.23` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
 2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
 3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

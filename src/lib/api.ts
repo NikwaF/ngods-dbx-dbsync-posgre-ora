@@ -225,7 +225,7 @@ export interface SyncLogEntry {
 }
 
 export interface SyncRunOptions {
-  onProgress?: (msg: string) => void;
+  onProgress?: (msg: string, percent?: number) => void;
   onLog?: (entry: Omit<SyncLogEntry, "id" | "ts">) => void;
   isCancelled?: () => boolean;
 }
@@ -258,6 +258,51 @@ async function runQueryStep(
     },
     elapsedMs,
   };
+}
+
+/**
+ * Discovers schemas for a single database (skips pg_databases query used only in Settings).
+ */
+export async function discoverSchemasOnly(
+  ws: WorkspaceMapping,
+  database?: string,
+): Promise<string[]> {
+  const plan = await invoke<{ steps: QueryStep[] }>("dbsync/plan/discovery", {
+    workspaceId: ws.id,
+    database: database || ws.defaultDatabase || "",
+  });
+  const schemaStep = plan.steps.find((s) => s.purpose === "schemas");
+  if (!schemaStep) return [];
+  const { payload: res } = await runQueryStep(ws.connectionId, schemaStep);
+  return res.rows.map((r) => String(r[0] ?? "")).filter(Boolean);
+}
+
+/**
+ * Runs async work across items with bounded concurrency while preserving order on error propagation.
+ */
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<void>,
+): Promise<void> {
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+  let firstErr: unknown = null;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      if (firstErr) return;
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      try {
+        await worker(items[idx], idx);
+      } catch (e) {
+        if (!firstErr) firstErr = e;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstErr) throw firstErr;
 }
 
 /**
@@ -520,9 +565,11 @@ async function runCatalogSteps(
   scopeLabel: string,
   steps: QueryStep[],
   totalReport: SyncReport,
-  progress: (msg: string) => void,
+  progress: (msg: string, pct?: number) => void,
   emit: (entry: Omit<SyncLogEntry, "id" | "ts">) => void,
   checkCancel: () => void,
+  basePct = 50,
+  spanPct = 45,
 ): Promise<{ allComplete: boolean }> {
   const tableStepIDs = new Set([
     "pg_columns",
@@ -533,57 +580,74 @@ async function runCatalogSteps(
     "ora_table_comments",
   ]);
   let allComplete = true;
-  let tableBufferStarted = false;
 
-  for (let i = 0; i < steps.length; i++) {
-    checkCancel();
-    const step = steps[i];
-    const stepScope = `${scopeLabel} · ${step.id}`;
-    progress(`[${scopeLabel}] ${step.purpose} (${i + 1}/${steps.length})…`);
-    emit({
-      level: "step",
-      scope: stepScope,
-      message: `Executing ${step.purpose} query (${i + 1}/${steps.length})…`,
-    });
-
-    let payload: QueryResultPayload;
-    try {
-      payload = await runQueryStepPaginated(
-        ws.connectionId,
-        ws.dialect,
-        step,
-        60000,
-        (page, count, trunc, ms) => {
-          emit({
-            level: trunc && page === MAX_PAGES ? "warn" : "ok",
-            scope: page > 1 ? `${stepScope} p${page}` : stepScope,
-            message: `${count} row(s)${trunc ? (page === MAX_PAGES ? " — TRUNCATED (max pages reached)" : " — fetching next page…") : ""}`,
-            elapsedMs: ms,
-          });
-        },
-      );
-    } catch (e) {
-      emit({
-        level: "err",
-        scope: stepScope,
-        message: `Query failed/timed out: ${e}`,
-      });
-      throw new Error(`[${stepScope}] ${e}`);
-    }
-
-    if (payload.truncated) {
-      allComplete = false;
-    }
-
+  // Partition steps into sequential table triplets vs independent non-table steps
+  // so non-table DB queries can execute up to 3 concurrently while sidecar applies stay serialized.
+  const tableTriplets: QueryStep[][] = [];
+  const otherSteps: QueryStep[] = [];
+  let curTriplet: QueryStep[] = [];
+  for (const step of steps) {
     if (tableStepIDs.has(step.id)) {
-      if (!tableBufferStarted) {
-        await invoke("dbsync/tables/begin", { workspaceId: ws.id, database: db });
-        tableBufferStarted = true;
+      if ((step.id === "pg_columns" || step.id === "ora_columns") && curTriplet.length > 0) {
+        tableTriplets.push(curTriplet);
+        curTriplet = [];
       }
+      curTriplet.push(step);
+    } else {
+      if (curTriplet.length > 0) {
+        tableTriplets.push(curTriplet);
+        curTriplet = [];
+      }
+      otherSteps.push(step);
+    }
+  }
+  if (curTriplet.length > 0) tableTriplets.push(curTriplet);
+
+  const totalSteps = Math.max(1, steps.length);
+  let completedSteps = 0;
+  const reportStepPct = (msg: string) => {
+    const pct = Math.min(98, Math.round(basePct + (completedSteps / totalSteps) * spanPct));
+    progress(msg, pct);
+  };
+
+  // 1. Run table triplets sequentially (columns -> constraints -> comments -> flush)
+  for (const triplet of tableTriplets) {
+    checkCancel();
+    await invoke("dbsync/tables/begin", { workspaceId: ws.id, database: db });
+    for (const step of triplet) {
+      checkCancel();
+      const stepScope = `${scopeLabel} · ${step.id}`;
+      reportStepPct(`[${scopeLabel}] ${step.purpose} (${completedSteps + 1}/${totalSteps})…`);
+      emit({
+        level: "step",
+        scope: stepScope,
+        message: `Executing ${step.purpose} query (${completedSteps + 1}/${totalSteps})…`,
+      });
+      let payload: QueryResultPayload;
+      try {
+        payload = await runQueryStepPaginated(
+          ws.connectionId,
+          ws.dialect,
+          step,
+          60000,
+          (page, count, trunc, ms) => {
+            emit({
+              level: trunc && page === MAX_PAGES ? "warn" : "ok",
+              scope: page > 1 ? `${stepScope} p${page}` : stepScope,
+              message: `${count} row(s)${trunc ? (page === MAX_PAGES ? " — TRUNCATED (max pages reached)" : " — fetching next page…") : ""}`,
+              elapsedMs: ms,
+            });
+          },
+        );
+      } catch (e) {
+        emit({ level: "err", scope: stepScope, message: `Query failed/timed out: ${e}` });
+        throw new Error(`[${stepScope}] ${e}`);
+      }
+      if (payload.truncated) allComplete = false;
       if (payload.rows.length > 0) {
-        progress(`[${scopeLabel}] Streaming ${step.purpose} (${payload.rows.length} rows)…`);
+        reportStepPct(`[${scopeLabel}] Streaming ${step.purpose} (${payload.rows.length} rows)…`);
         await streamTableChunks(ws.id, db, payload, (done, tot) => {
-          progress(`[${scopeLabel}] Streaming ${step.purpose} (${done}/${tot})…`);
+          reportStepPct(`[${scopeLabel}] Streaming ${step.purpose} (${done}/${tot})…`);
         });
         emit({
           level: "info",
@@ -591,60 +655,97 @@ async function runCatalogSteps(
           message: `Buffered ${payload.rows.length} ${step.purpose} row(s) in sidecar`,
         });
       }
-      // Flush each table triplet (columns -> constraints -> comments) immediately to keep sidecar memory low.
-      const nextStep = steps[i + 1];
-      const nextIsSiblingTableStep =
-        nextStep &&
-        tableStepIDs.has(nextStep.id) &&
-        nextStep.id !== "pg_columns" &&
-        nextStep.id !== "ora_columns";
-      if (!nextIsSiblingTableStep && tableBufferStarted) {
-        progress(`[${scopeLabel}] Building & writing tables…`);
-        emit({
-          level: "step",
-          scope: `${scopeLabel} · tables`,
-          message: "Assembling CREATE TABLE DDL & writing files…",
-        });
-        const rep = await invoke<SyncReport>(
-          "dbsync/tables/flush",
-          { workspaceId: ws.id, database: db, origin: "external", skipStateSave: true },
-          120000,
-        );
-        totalReport.added.push(...rep.added);
-        totalReport.updated.push(...rep.updated);
-        if (rep.conflicts?.length) {
-          totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
-        }
-        totalReport.unchanged += rep.unchanged;
-        emit({
-          level: "ok",
-          scope: `${scopeLabel} · tables`,
-          message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
-          elapsedMs: rep.durationMs,
-        });
-        tableBufferStarted = false;
-      }
-      continue;
+      completedSteps++;
     }
+    reportStepPct(`[${scopeLabel}] Building & writing tables…`);
+    emit({
+      level: "step",
+      scope: `${scopeLabel} · tables`,
+      message: "Assembling CREATE TABLE DDL & writing files…",
+    });
+    const rep = await invoke<SyncReport>(
+      "dbsync/tables/flush",
+      { workspaceId: ws.id, database: db, origin: "external", skipStateSave: true },
+      120000,
+    );
+    totalReport.added.push(...rep.added);
+    totalReport.updated.push(...rep.updated);
+    if (rep.conflicts?.length) {
+      totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
+    }
+    totalReport.unchanged += rep.unchanged;
+    emit({
+      level: "ok",
+      scope: `${scopeLabel} · tables`,
+      message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
+      elapsedMs: rep.durationMs,
+    });
+  }
 
-    if (payload.rows.length > 0) {
-      progress(`[${scopeLabel}] Writing ${step.purpose} (${payload.rows.length} rows)…`);
-      const rep = await applyPayloadChunked(ws.id, db, payload, (done, tot) => {
-        progress(`[${scopeLabel}] Writing ${step.purpose} (${done}/${tot})…`);
-      });
-      totalReport.added.push(...rep.added);
-      totalReport.updated.push(...rep.updated);
-      if (rep.conflicts?.length) {
-        totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
-      }
-      totalReport.unchanged += rep.unchanged;
+  // 2. Run independent non-table steps with bounded DB query concurrency (3 for PG, 2 for Oracle)
+  // while serializing sidecar applySnapshot writes via a promise chain (pipelining DB fetch + disk write).
+  if (otherSteps.length > 0) {
+    const queryConcurrency = ws.dialect === "postgres" ? 3 : 2;
+    let applyChain: Promise<void> = Promise.resolve();
+
+    await runWithConcurrency(otherSteps, queryConcurrency, async (step) => {
+      checkCancel();
+      const stepScope = `${scopeLabel} · ${step.id}`;
+      reportStepPct(`[${scopeLabel}] Fetching ${step.purpose}…`);
       emit({
-        level: "ok",
-        scope: `${scopeLabel} · apply:${step.purpose}`,
-        message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
-        elapsedMs: rep.durationMs,
+        level: "step",
+        scope: stepScope,
+        message: `Executing ${step.purpose} query…`,
       });
-    }
+      let payload: QueryResultPayload;
+      try {
+        payload = await runQueryStepPaginated(
+          ws.connectionId,
+          ws.dialect,
+          step,
+          60000,
+          (page, count, trunc, ms) => {
+            emit({
+              level: trunc && page === MAX_PAGES ? "warn" : "ok",
+              scope: page > 1 ? `${stepScope} p${page}` : stepScope,
+              message: `${count} row(s)${trunc ? (page === MAX_PAGES ? " — TRUNCATED (max pages reached)" : " — fetching next page…") : ""}`,
+              elapsedMs: ms,
+            });
+          },
+        );
+      } catch (e) {
+        emit({ level: "err", scope: stepScope, message: `Query failed/timed out: ${e}` });
+        throw new Error(`[${stepScope}] ${e}`);
+      }
+      if (payload.truncated) allComplete = false;
+
+      // Pipeline: enqueue sidecar apply while other workers continue fetching DB queries.
+      const myApply = applyChain.then(async () => {
+        checkCancel();
+        if (payload.rows.length > 0) {
+          reportStepPct(`[${scopeLabel}] Writing ${step.purpose} (${payload.rows.length} rows)…`);
+          const rep = await applyPayloadChunked(ws.id, db, payload, (done, tot) => {
+            reportStepPct(`[${scopeLabel}] Writing ${step.purpose} (${done}/${tot})…`);
+          });
+          totalReport.added.push(...rep.added);
+          totalReport.updated.push(...rep.updated);
+          if (rep.conflicts?.length) {
+            totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
+          }
+          totalReport.unchanged += rep.unchanged;
+          emit({
+            level: "ok",
+            scope: `${scopeLabel} · apply:${step.purpose}`,
+            message: `Applied: +${rep.added.length} added, ~${rep.updated.length} updated, ${rep.unchanged} unchanged`,
+            elapsedMs: rep.durationMs,
+          });
+        }
+        completedSteps++;
+        reportStepPct(`[${scopeLabel}] Synced ${step.purpose}`);
+      });
+      applyChain = myApply.catch(() => {});
+      await myApply;
+    });
   }
 
   return { allComplete };
@@ -662,7 +763,7 @@ export async function runHostSync(
 ): Promise<SyncReport> {
   const options: SyncRunOptions = typeof opts === "function" ? { onProgress: opts } : opts || {};
   const emit = (entry: Omit<SyncLogEntry, "id" | "ts">) => options.onLog?.(entry);
-  const progress = (msg: string) => options.onProgress?.(msg);
+  const progress = (msg: string, pct?: number) => options.onProgress?.(msg, pct);
   const checkCancel = () => {
     if (options.isCancelled?.()) {
       emit({ level: "warn", scope: ws.name, message: "Sync cancelled by user." });
@@ -691,16 +792,18 @@ export async function runHostSync(
   };
   const t0 = performance.now();
 
-  for (const db of targetDbs) {
+  for (let dbIdx = 0; dbIdx < targetDbs.length; dbIdx++) {
+    const db = targetDbs[dbIdx];
     checkCancel();
     const dbLabel = db || "(default)";
-    progress(`Discovering schemas in ${dbLabel}…`);
+    const dbBasePct = Math.round((dbIdx / targetDbs.length) * 100);
+    const dbSpanPct = Math.round(100 / targetDbs.length);
+    progress(`Discovering schemas in ${dbLabel}…`, dbBasePct + 2);
     emit({ level: "step", scope: dbLabel, message: "Discovering schemas…" });
 
     let activeSchemas: string[] = [];
     try {
-      const scope = await discoverDatabaseScope(ws, db);
-      activeSchemas = scope.schemas;
+      activeSchemas = await discoverSchemasOnly(ws, db);
       emit({
         level: "ok",
         scope: dbLabel,
@@ -741,12 +844,16 @@ export async function runHostSync(
         await invoke("dbsync/fp/begin", { workspaceId: ws.id, database: db });
         let fpComplete = true;
         let totalFpRows = 0;
+        let fpDone = 0;
+        const fpConcurrency = cfg.dialect === "postgres" ? 3 : 1;
 
-        for (let i = 0; i < fpSteps.length; i++) {
+        await runWithConcurrency(fpSteps, fpConcurrency, async (step, i) => {
           checkCancel();
-          const step = fpSteps[i];
           const stepScope = `${dbLabel} · ${step.id}`;
-          progress(`[${dbLabel}] Fingerprinting ${step.purpose} (${i + 1}/${fpSteps.length})…`);
+          progress(
+            `[${dbLabel}] Fingerprinting ${step.purpose} (${fpDone + 1}/${fpSteps.length})…`,
+            dbBasePct + Math.round((fpDone / Math.max(1, fpSteps.length)) * dbSpanPct * 0.45),
+          );
           emit({
             level: "step",
             scope: stepScope,
@@ -772,11 +879,16 @@ export async function runHostSync(
             if (payload.rows.length > 0) {
               await streamFingerprintChunks(ws.id, db, payload);
             }
+            fpDone++;
+            progress(
+              `[${dbLabel}] Fingerprinted ${fpDone}/${fpSteps.length} types`,
+              dbBasePct + Math.round((fpDone / Math.max(1, fpSteps.length)) * dbSpanPct * 0.45),
+            );
           } catch (e) {
             emit({ level: "err", scope: stepScope, message: String(e) });
             throw new Error(`[${stepScope}] ${e}`);
           }
-        }
+        });
 
         if (!fpComplete) dbAllComplete = false;
 
@@ -822,6 +934,8 @@ export async function runHostSync(
             progress,
             emit,
             checkCancel,
+            dbBasePct + Math.round(dbSpanPct * 0.5),
+            Math.round(dbSpanPct * 0.45),
           );
           if (!res.allComplete) dbAllComplete = false;
         }
@@ -834,7 +948,8 @@ export async function runHostSync(
             ? filteredSchemas.map((s) => [s])
             : [filteredSchemas];
 
-        for (const batch of schemaBatches) {
+        for (let bi = 0; bi < schemaBatches.length; bi++) {
+          const batch = schemaBatches[bi];
           if (batch.length === 0) continue;
           const scopeLabel = batch.length === 1 ? `${dbLabel}.${batch[0]}` : dbLabel;
           const catPlan = await invoke<{ steps: QueryStep[]; changedCount: number }>(
@@ -854,6 +969,8 @@ export async function runHostSync(
             progress,
             emit,
             checkCancel,
+            dbBasePct + Math.round((bi / Math.max(1, schemaBatches.length)) * dbSpanPct * 0.9),
+            Math.round((dbSpanPct * 0.9) / Math.max(1, schemaBatches.length)),
           );
           if (!res.allComplete) dbAllComplete = false;
         }
@@ -862,6 +979,7 @@ export async function runHostSync(
       }
 
       // Finalize DB session (Safe Delete Guard + save state once + rebuild fuzzy index once).
+      progress(`[${dbLabel}] Finalizing & updating index…`, Math.min(99, dbBasePct + dbSpanPct - 2));
       const fin = await invoke<SyncReport>(
         "dbsync/apply/finalize",
         {

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -99,28 +100,51 @@ func nulPathspec(paths []string) []byte {
 }
 
 // Status reads branch, ahead/behind, and staged/unstaged file lists.
+// Runs `git status` and `git remote` concurrently and derives IsRepo/HasHEAD
+// directly from porcelain output (cutting 4 sequential git spawns down to 2 parallel).
 func (s *Service) Status(ctx context.Context, repoPath string) (*RepoStatus, error) {
 	res := &RepoStatus{
 		Staged:   []FileChange{},
 		Unstaged: []FileChange{},
 	}
-	if _, _, err := s.run(ctx, repoPath, "rev-parse", "--is-inside-work-tree"); err != nil {
+	if strings.TrimSpace(repoPath) == "" {
 		return res, nil
 	}
+
+	var (
+		statusOut, statusErr string
+		statusRunErr         error
+		remOut               string
+		remErr               error
+		wg                   sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		statusOut, statusErr, statusRunErr = s.run(ctx, repoPath, "status", "--porcelain=v1", "-b", "-z", "-uall")
+	}()
+	go func() {
+		defer wg.Done()
+		remOut, _, remErr = s.run(ctx, repoPath, "remote")
+	}()
+	wg.Wait()
+
+	if statusRunErr != nil {
+		lowerErr := strings.ToLower(statusErr)
+		if strings.Contains(lowerErr, "not a git repository") || os.IsNotExist(statusRunErr) {
+			return res, nil
+		}
+		// Directory itself may not exist yet.
+		if _, statErr := os.Stat(repoPath); statErr != nil {
+			return res, nil
+		}
+		return nil, fmt.Errorf("git status failed: %s", strings.TrimSpace(statusErr))
+	}
 	res.IsRepo = true
-
-	// Branch & ahead/behind via -b --porcelain=v1 -z (single fast git call).
-	out, stderr, err := s.run(ctx, repoPath, "status", "--porcelain=v1", "-b", "-z", "-uall")
-	if err != nil {
-		return nil, fmt.Errorf("git status failed: %s", strings.TrimSpace(stderr))
-	}
-	parsePorcelainStatus(out, res)
-
-	if remOut, _, remErr := s.run(ctx, repoPath, "remote"); remErr == nil && strings.TrimSpace(remOut) != "" {
+	res.HasHEAD = true
+	parsePorcelainStatus(statusOut, res)
+	if remErr == nil && strings.TrimSpace(remOut) != "" {
 		res.HasRemote = true
-	}
-	if _, _, headErr := s.run(ctx, repoPath, "rev-parse", "--verify", "HEAD"); headErr == nil {
-		res.HasHEAD = true
 	}
 	return res, nil
 }
@@ -179,10 +203,12 @@ func parseBranchHeader(hdr string, res *RepoStatus) {
 	hdr = strings.TrimSpace(hdr)
 	if strings.HasPrefix(hdr, "No commits yet on ") {
 		res.Branch = strings.TrimPrefix(hdr, "No commits yet on ")
+		res.HasHEAD = false
 		return
 	}
 	if strings.HasPrefix(hdr, "Initial commit on ") {
 		res.Branch = strings.TrimPrefix(hdr, "Initial commit on ")
+		res.HasHEAD = false
 		return
 	}
 	// Format: main...origin/main [ahead 1, behind 2]
@@ -262,11 +288,28 @@ func (s *Service) ShowFileAtIndex(ctx context.Context, repoPath, relPath string)
 // ReadIndexOIDs returns a map of relative path -> Git blob SHA-1 OID for all staged/indexed files
 // using a single fast `git ls-files --stage -z` call (~0.4s for 38k files; avoids decompressing blobs).
 func (s *Service) ReadIndexOIDs(ctx context.Context, repoPath string) (map[string]string, error) {
-	out, stderr, err := s.run(ctx, repoPath, "ls-files", "--stage", "-z")
+	return s.ReadIndexOIDsForPaths(ctx, repoPath, nil)
+}
+
+// ReadIndexOIDsForPaths scopes `git ls-files --stage -z` to specific paths when <= 60 paths are requested
+// (~15ms vs ~440ms full scan on 38k-file repos), falling back to a full scan for larger batches.
+func (s *Service) ReadIndexOIDsForPaths(ctx context.Context, repoPath string, paths []string) (map[string]string, error) {
+	args := []string{"ls-files", "--stage", "-z"}
+	if len(paths) > 0 && len(paths) <= 60 {
+		args = append(args, "--")
+		for _, p := range paths {
+			args = append(args, filepath.ToSlash(p))
+		}
+	}
+	out, stderr, err := s.run(ctx, repoPath, args...)
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files --stage failed: %s", strings.TrimSpace(stderr))
 	}
-	oids := make(map[string]string, 1024)
+	capHint := 1024
+	if len(paths) > 0 && len(paths) < capHint {
+		capHint = len(paths)
+	}
+	oids := make(map[string]string, capHint)
 	for _, entry := range strings.Split(out, "\x00") {
 		if entry == "" {
 			continue

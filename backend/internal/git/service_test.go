@@ -33,8 +33,18 @@ func TestGitLifecycleAndSuggestCommit(t *testing.T) {
 	if err != nil || !st.IsRepo {
 		t.Fatalf("Status failed: st=%+v err=%v", st, err)
 	}
+	if st.HasHEAD {
+		t.Fatalf("expected HasHEAD=false before initial commit, got true")
+	}
 	if len(st.Unstaged) != 1 || st.Unstaged[0].Status != "U" {
 		t.Fatalf("expected 1 untracked file, got %+v", st.Unstaged)
+	}
+
+	// Non-git directory returns IsRepo=false cleanly without error.
+	nonRepo := t.TempDir()
+	nonSt, nonErr := svc.Status(ctx, nonRepo)
+	if nonErr != nil || nonSt.IsRepo {
+		t.Fatalf("expected non-repo status IsRepo=false err=nil, got st=%+v err=%v", nonSt, nonErr)
 	}
 
 	diffNew, err := svc.Diff(ctx, repo, "hr/procedures/sp_promote_emp.sql", false, true)

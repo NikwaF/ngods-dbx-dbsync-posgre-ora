@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import {
     ALL_OBJECT_TYPES,
     discoverDatabaseScope,
@@ -22,6 +23,8 @@
   }
 
   let { open, connections, workspace, onClose, onSaved, onDeleted, onGitChanged }: Props = $props();
+
+  let activeTab = $state<"repo" | "scope" | "sync">("repo");
 
   // Stable ID per modal session so clicking Discover multiple times never creates duplicate workspaces.
   let draftWorkspaceId = $state("");
@@ -85,6 +88,7 @@
 
   $effect(() => {
     if (!open) return;
+    activeTab = "repo";
     errMsg = "";
     statusMsg = "";
     if (workspace) {
@@ -99,7 +103,7 @@
       remotes = [];
       remoteName = "origin";
       remoteUrl = "";
-      loadRepoConfig(workspace.repoPath, workspace.dialect);
+      void loadRepoConfig(workspace.repoPath, workspace.dialect);
     } else {
       draftWorkspaceId = `ws-${Date.now()}`;
       const first = connections[0];
@@ -127,6 +131,18 @@
       lineEnding = "lf";
       blockedBranchesText = "main, master, prod, production";
     }
+  });
+
+  $effect(() => {
+    if (!open) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   });
 
   function cleanPath(p: string): string {
@@ -200,18 +216,18 @@
       errMsg = "Enter a remote URL (SSH or HTTPS).";
       return;
     }
-    const name = remoteName.trim() || "origin";
+    const rName = remoteName.trim() || "origin";
     repoPath = target;
     busy = true;
     try {
       const res = await invoke<{ remotes: RemoteInfo[] }>("dbsync/git/remote/set", {
         repoPath: target,
-        name,
+        name: rName,
         url: remoteUrl.trim(),
       });
       remotes = res.remotes || [];
-      remoteName = name;
-      statusMsg = `Saved remote "${name}" → ${remoteUrl.trim()}`;
+      remoteName = rName;
+      statusMsg = `Saved remote "${rName}" → ${remoteUrl.trim()}`;
       onGitChanged?.();
     } catch (e) {
       errMsg = String(e);
@@ -220,7 +236,7 @@
     }
   }
 
-  async function handleRemoveRemote(name: string) {
+  async function handleRemoveRemote(rName: string) {
     errMsg = "";
     statusMsg = "";
     const target = cleanPath(repoPath);
@@ -229,14 +245,14 @@
     try {
       const res = await invoke<{ remotes: RemoteInfo[] }>("dbsync/git/remote/remove", {
         repoPath: target,
-        name,
+        name: rName,
       });
       remotes = res.remotes || [];
-      if (remoteName === name) {
+      if (remoteName === rName) {
         remoteName = "origin";
         remoteUrl = "";
       }
-      statusMsg = `Removed remote "${name}"`;
+      statusMsg = `Removed remote "${rName}"`;
       onGitChanged?.();
     } catch (e) {
       errMsg = String(e);
@@ -296,7 +312,7 @@
     errMsg = "";
     statusMsg = "";
     if (!connectionId) {
-      errMsg = "Select a DBX connection first.";
+      errMsg = "Select a DBX connection in the Repository & Git tab first.";
       return;
     }
     const target = cleanPath(repoPath);
@@ -315,7 +331,6 @@
         pollingSeconds,
         useDirectConn: false,
       };
-      // Ensure workspace exists for discovery planner if new.
       if (target) {
         await invoke("dbsync/workspaces/save", { ...tempWs });
       }
@@ -326,7 +341,6 @@
         if (match) selectedDatabases = [match];
       }
 
-      // Discover schemas across ALL checked databases (so e.g. both mcgdata & oti load independently).
       const targetDbs =
         activeDialect === "postgres" && selectedDatabases.length > 0
           ? selectedDatabases
@@ -361,6 +375,7 @@
     errMsg = "";
     const target = cleanPath(repoPath);
     if (!connectionId || !target) {
+      activeTab = "repo";
       errMsg = "Connection and local Git repo path are required.";
       return;
     }
@@ -441,30 +456,70 @@
 
 {#if open}
   <div class="backdrop" role="presentation">
-    <div class="modal dbx-card" role="dialog" aria-modal="true" aria-label="Workspace Settings">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Workspace Settings">
       <header class="modal-header">
-        <h2>{workspace ? "Workspace Settings" : "New DB Git Sync Workspace"}</h2>
-        <button class="dbx-btn dbx-btn--ghost" type="button" onclick={onClose}>✕</button>
+        <div class="head-title">
+          <span class="head-icon"><Icon name="settings" size={15} /></span>
+          <div>
+            <h2>{workspace ? "Workspace Settings" : "New Workspace"}</h2>
+            <p class="head-sub">{activeDialect} · {environment}</p>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-icon" type="button" onclick={onClose} title="Close">
+          <Icon name="x" size={15} />
+        </button>
       </header>
 
-      <div class="modal-body">
-        {#if errMsg}
-          <div class="banner err">{errMsg}</div>
-        {/if}
-        {#if statusMsg}
-          <div class="banner ok">{statusMsg}</div>
-        {/if}
+      <div class="tab-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "repo"}
+          class={["tab-btn", activeTab === "repo" && "active"]}
+          onclick={() => (activeTab = "repo")}
+        >
+          <Icon name="branch" size={13} />
+          <span>Repository &amp; Git</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "scope"}
+          class={["tab-btn", activeTab === "scope" && "active"]}
+          onclick={() => (activeTab = "scope")}
+        >
+          <Icon name="database" size={13} />
+          <span>DB Scope &amp; Filters</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "sync"}
+          class={["tab-btn", activeTab === "sync" && "active"]}
+          onclick={() => (activeTab = "sync")}
+        >
+          <Icon name="shield" size={13} />
+          <span>Sync &amp; Guards</span>
+        </button>
+      </div>
 
-        <div class="section">
-          <div class="dbx-section-title">Connection & Repository</div>
+      {#if errMsg}
+        <div class="banner err">{errMsg}</div>
+      {/if}
+      {#if statusMsg}
+        <div class="banner ok">{statusMsg}</div>
+      {/if}
+
+      <div class="modal-body">
+        {#if activeTab === "repo"}
           <div class="grid2">
             <label class="field">
-              <span class="dbx-label">Workspace Name</span>
-              <input class="dbx-input" bind:value={name} placeholder="Core PG Dev" />
+              <span class="label">Workspace Name</span>
+              <input class="input" bind:value={name} placeholder="Core PG Dev" />
             </label>
             <label class="field">
-              <span class="dbx-label">DBX Connection ({activeDialect})</span>
-              <select class="dbx-select" bind:value={connectionId}>
+              <span class="label">DBX Connection ({activeDialect})</span>
+              <select class="select" bind:value={connectionId}>
                 {#each connections as conn (conn.id)}
                   <option value={conn.id}>
                     {conn.name} ({conn.dialect || conn.dbType || "?"})
@@ -475,43 +530,56 @@
           </div>
 
           <label class="field">
-            <span class="dbx-label">Local Git Repo Path</span>
+            <span class="label">Local Git Repository Path</span>
             <div class="inline">
-              <input class="dbx-input" bind:value={repoPath} placeholder="D:/repos/my-db-schema" />
-              <button class="dbx-btn" type="button" disabled={busy} onclick={handleGitInit}>
+              <input class="input flex1" bind:value={repoPath} placeholder="D:/repos/my-db-schema" />
+              <button class="btn" type="button" disabled={busy} onclick={handleGitInit}>
                 git init
               </button>
             </div>
           </label>
 
+          <div class="grid2">
+            <label class="field">
+              <span class="label">Subfolder (optional baseDir)</span>
+              <input class="input" bind:value={baseDir} placeholder="database (optional)" />
+            </label>
+            <label class="field">
+              <span class="label">Default Database</span>
+              <input class="input" bind:value={defaultDatabase} placeholder="postgres" />
+            </label>
+          </div>
+
+          <div class="divider"></div>
+
           <label class="field">
-            <span class="dbx-label">Clone Remote (optional, uses OS SSH / Git Credential Manager)</span>
+            <span class="label">Clone Remote into Path (uses OS SSH / Credential Manager)</span>
             <div class="inline">
               <input
-                class="dbx-input"
+                class="input flex1"
                 bind:value={cloneUrl}
-                placeholder="https://github.com/org/db-schema.git"
+                placeholder="git@host:org/db-schema.git or https://…"
               />
-              <button class="dbx-btn" type="button" disabled={busy} onclick={handleGitClone}>
+              <button class="btn" type="button" disabled={busy} onclick={handleGitClone}>
                 git clone
               </button>
             </div>
           </label>
 
           <div class="field">
-            <span class="dbx-label">Manage Git Remote (add / update URL)</span>
+            <span class="label">Git Remotes</span>
             <div class="inline">
               <input
-                class="dbx-input remote-name-input"
+                class="input remote-name-input"
                 bind:value={remoteName}
                 placeholder="origin"
               />
               <input
-                class="dbx-input"
+                class="input flex1"
                 bind:value={remoteUrl}
                 placeholder="git@host:org/repo.git or https://host/org/repo.git"
               />
-              <button class="dbx-btn" type="button" disabled={busy} onclick={handleSaveRemote}>
+              <button class="btn" type="button" disabled={busy} onclick={handleSaveRemote}>
                 Save Remote
               </button>
             </div>
@@ -533,10 +601,9 @@
                     </button>
                     <button
                       type="button"
-                      class="dbx-btn dbx-btn--ghost remote-del"
+                      class="btn btn-ghost btn-xs remote-del"
                       disabled={busy}
                       onclick={() => handleRemoveRemote(r.name)}
-                      title="Remove remote"
                     >
                       Remove
                     </button>
@@ -545,41 +612,23 @@
               </div>
             {/if}
           </div>
-
-          <div class="grid3">
-            <label class="field">
-              <span class="dbx-label">Subfolder (baseDir)</span>
-              <input class="dbx-input" bind:value={baseDir} placeholder="database (optional)" />
-            </label>
-            <label class="field">
-              <span class="dbx-label">Environment Tag</span>
-              <select class="dbx-select" bind:value={environment}>
-                <option value="dev">dev</option>
-                <option value="staging">staging</option>
-                <option value="prod">prod</option>
-              </select>
-            </label>
-            <label class="field">
-              <span class="dbx-label">Default Database (PG)</span>
-              <input class="dbx-input" bind:value={defaultDatabase} placeholder="postgres" />
-            </label>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-head">
-            <span class="dbx-section-title">Scope Filter (4-Level)</span>
-            <button class="dbx-btn" type="button" disabled={busy} onclick={handleDiscover}>
-              Discover DBs & Schemas
+        {:else if activeTab === "scope"}
+          <div class="scope-bar">
+            <span class="scope-hint">
+              Discover databases &amp; schemas live from the selected DBX connection.
+            </span>
+            <button class="btn btn-primary" type="button" disabled={busy} onclick={handleDiscover}>
+              <Icon name="refresh" size={12} class={busy ? "spin" : ""} />
+              <span>{busy ? "Discovering…" : "Discover DBs & Schemas"}</span>
             </button>
           </div>
 
           {#if activeDialect === "postgres" && availableDatabases.length > 0}
             <div class="field">
-              <span class="dbx-label">Databases (empty = default DB only)</span>
+              <span class="label">Databases (empty = default DB only)</span>
               <div class="chips">
                 {#each availableDatabases as db}
-                  <label class="chip">
+                  <label class={["chip", selectedDatabases.includes(db) && "checked"]}>
                     <input
                       type="checkbox"
                       checked={selectedDatabases.includes(db)}
@@ -594,12 +643,10 @@
 
           <div class="field">
             <div class="inline-between">
-              <span class="dbx-label">
-                Schemas Include Whitelist (per database · empty = all non-system schemas)
-              </span>
+              <span class="label">Schemas Whitelist (empty = all non-system schemas)</span>
               {#if Object.keys(availableSchemasByDb).length > 0}
                 <input
-                  class="dbx-input mini"
+                  class="input mini-input"
                   placeholder="Filter schemas…"
                   bind:value={schemaFilter}
                 />
@@ -607,7 +654,7 @@
             </div>
             {#if activeDialect === "postgres" && selectedDatabases.length > 1}
               <div class="multi-hint">
-                Multi-DB aktif → file disimpan terpisah per DB: <code>&lt;database&gt;/&lt;schema&gt;/&lt;type&gt;/&lt;name&gt;.sql</code> (schema dengan nama sama antar DB tidak akan tabrakan).
+                Multi-DB active → files saved per DB: <code>&lt;database&gt;/&lt;schema&gt;/&lt;type&gt;/&lt;name&gt;.sql</code>
               </div>
             {/if}
             {#if Object.keys(availableSchemasByDb).length > 0}
@@ -616,22 +663,39 @@
                   <div class="db-group">
                     <div class="db-group-head">
                       <strong>{dbKey}</strong>
-                      <span class="db-group-meta">
-                        {(selectedSchemasByDb[dbKey] || []).length} selected
-                      </span>
+                      <div class="db-group-right">
+                        <span class="db-group-meta">{(selectedSchemasByDb[dbKey] || []).length} selected</span>
+                        {#if availableSchemasByDb[dbKey]?.length}
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onclick={() =>
+                              (selectedSchemasByDb = {
+                                ...selectedSchemasByDb,
+                                [dbKey]: [...(availableSchemasByDb[dbKey] || [])],
+                              })}
+                          >
+                            All
+                          </button>
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onclick={() =>
+                              (selectedSchemasByDb = { ...selectedSchemasByDb, [dbKey]: [] })}
+                          >
+                            Clear
+                          </button>
+                        {/if}
+                      </div>
                     </div>
                     {#if discoveryErrorsByDb[dbKey]}
-                      <div class="banner err">
-                        {discoveryErrorsByDb[dbKey]}
-                      </div>
+                      <div class="banner err">{discoveryErrorsByDb[dbKey]}</div>
                     {:else if !availableSchemasByDb[dbKey]}
-                      <div class="db-group-meta">
-                        Click "Discover DBs &amp; Schemas" to load schemas for {dbKey}.
-                      </div>
+                      <div class="db-group-meta">Click "Discover DBs &amp; Schemas" to load schemas for {dbKey}.</div>
                     {:else}
                       <div class="chips scroll">
                         {#each filterSchemaList(availableSchemasByDb[dbKey]) as sc}
-                          <label class="chip">
+                          <label class={["chip", (selectedSchemasByDb[dbKey] || []).includes(sc) && "checked"]}>
                             <input
                               type="checkbox"
                               checked={(selectedSchemasByDb[dbKey] || []).includes(sc)}
@@ -647,7 +711,7 @@
               </div>
             {:else}
               <input
-                class="dbx-input"
+                class="input"
                 placeholder="Comma-separated schemas, e.g. public, billing (or click Discover)"
                 value={selectedSchemas.join(", ")}
                 oninput={(e) =>
@@ -660,10 +724,16 @@
           </div>
 
           <div class="field">
-            <span class="dbx-label">Object Types</span>
+            <div class="inline-between">
+              <span class="label">Object Types ({selectedTypes.length}/{ALL_OBJECT_TYPES.length})</span>
+              <div class="inline">
+                <button type="button" class="link-btn" onclick={() => (selectedTypes = [...ALL_OBJECT_TYPES])}>All</button>
+                <button type="button" class="link-btn" onclick={() => (selectedTypes = [])}>None</button>
+              </div>
+            </div>
             <div class="chips">
               {#each ALL_OBJECT_TYPES as t}
-                <label class="chip">
+                <label class={["chip", selectedTypes.includes(t) && "checked"]}>
                   <input
                     type="checkbox"
                     checked={selectedTypes.includes(t)}
@@ -676,53 +746,82 @@
           </div>
 
           <label class="field">
-            <span class="dbx-label">Exclude Name Patterns (comma-separated globs)</span>
+            <span class="label">Exclude Name Patterns (comma-separated globs)</span>
             <input
-              class="dbx-input"
+              class="input"
               bind:value={excludePatternsText}
               placeholder="tmp_*, *_backup"
             />
           </label>
-        </div>
-
-        <div class="section">
-          <div class="dbx-section-title">Normalization, Polling & Branch-Env Guard</div>
-          <div class="chips">
-            <label class="chip">
-              <input type="checkbox" bind:checked={stripTablespace} /> Strip TABLESPACE
-            </label>
-            <label class="chip">
-              <input type="checkbox" bind:checked={stripStorage} /> Strip STORAGE / PCTFREE
-            </label>
-            <label class="chip">
-              <input type="checkbox" bind:checked={stripOwner} /> Strip OWNER TO
-            </label>
-            <label class="chip">
-              <input type="checkbox" bind:checked={pollingEnabled} /> Background polling (sec):
-            </label>
-            <input
-              class="dbx-input mini"
-              type="number"
-              min="15"
-              bind:value={pollingSeconds}
-              disabled={!pollingEnabled}
-            />
+        {:else}
+          <div class="field">
+            <span class="label">Portable DDL Normalization</span>
+            <div class="chips">
+              <label class={["chip", stripTablespace && "checked"]}>
+                <input type="checkbox" bind:checked={stripTablespace} /> Strip TABLESPACE
+              </label>
+              <label class={["chip", stripStorage && "checked"]}>
+                <input type="checkbox" bind:checked={stripStorage} /> Strip STORAGE / PCTFREE
+              </label>
+              <label class={["chip", stripOwner && "checked"]}>
+                <input type="checkbox" bind:checked={stripOwner} /> Strip OWNER TO
+              </label>
+            </div>
           </div>
-          <label class="field">
-            <span class="dbx-label">Blocked branches for "{environment}" env (Branch-Env Guard)</span>
-            <input
-              class="dbx-input"
-              bind:value={blockedBranchesText}
-              placeholder="main, master, prod"
-            />
-          </label>
-        </div>
+
+          <div class="grid2">
+            <label class="field">
+              <span class="label">Line Ending</span>
+              <select class="select" bind:value={lineEnding}>
+                <option value="lf">LF (\n) — recommended</option>
+                <option value="crlf">CRLF (\r\n)</option>
+              </select>
+            </label>
+            <div class="field">
+              <span class="label">Background Polling (while tab open)</span>
+              <div class="inline">
+                <label class={["chip", pollingEnabled && "checked"]}>
+                  <input type="checkbox" bind:checked={pollingEnabled} /> Enabled
+                </label>
+                <input
+                  class="input mini-num"
+                  type="number"
+                  min="15"
+                  bind:value={pollingSeconds}
+                  disabled={!pollingEnabled}
+                />
+                <span class="unit">sec</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="grid2">
+            <label class="field">
+              <span class="label">Environment Tag</span>
+              <select class="select" bind:value={environment}>
+                <option value="dev">dev</option>
+                <option value="staging">staging</option>
+                <option value="prod">prod</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="label">Blocked Branches for "{environment}" (Branch-Env Guard)</span>
+              <input
+                class="input"
+                bind:value={blockedBranchesText}
+                placeholder="main, master, prod, production"
+              />
+            </label>
+          </div>
+        {/if}
       </div>
 
       <footer class="modal-footer">
         {#if workspace && onDeleted}
           <button
-            class="dbx-btn dbx-btn--danger"
+            class="btn btn-danger"
             type="button"
             disabled={busy}
             style="margin-right:auto"
@@ -739,12 +838,14 @@
               }
             }}
           >
-            Delete Workspace
+            <Icon name="trash" size={13} />
+            <span>Delete Workspace</span>
           </button>
         {/if}
-        <button class="dbx-btn dbx-btn--ghost" type="button" onclick={onClose}>Cancel</button>
-        <button class="dbx-btn dbx-btn--primary" type="button" disabled={busy} onclick={handleSave}>
-          Save Workspace & .dbsync.json
+        <button class="btn btn-ghost" type="button" onclick={onClose}>Cancel</button>
+        <button class="btn btn-primary" type="button" disabled={busy} onclick={handleSave}>
+          <Icon name="check" size={13} />
+          <span>Save Settings</span>
         </button>
       </footer>
     </div>
@@ -755,7 +856,8 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.48);
+    background: rgba(0, 0, 0, 0.54);
+    backdrop-filter: blur(2px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -763,77 +865,149 @@
     padding: 16px;
   }
   .modal {
-    width: min(760px, 96vw);
-    max-height: 90vh;
+    width: min(720px, 96vw);
+    max-height: 88vh;
     display: flex;
     flex-direction: column;
-    padding: 0;
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
     overflow: hidden;
-    background: var(--color-background, #18181b);
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    background: var(--surface-elevated);
+    box-shadow: var(--shadow-modal);
   }
-  .modal-header,
-  .modal-footer {
+  .modal-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 16px;
-    border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-1);
+    flex-shrink: 0;
   }
-  .modal-footer {
-    border-bottom: 0;
-    border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-    justify-content: flex-end;
-    gap: 8px;
+  .head-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .head-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
   h2 {
     margin: 0;
-    font-size: 15px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .head-sub {
+    margin: 1px 0 0;
+    font-size: 11px;
+    color: var(--fg-muted);
+    font-family: var(--font-mono);
+  }
+  .tab-bar {
+    display: flex;
+    gap: 2px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-1);
+    flex-shrink: 0;
+  }
+  .tab-btn {
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--fg-muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 8px 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: -1px;
+  }
+  .tab-btn:hover {
+    color: var(--fg);
+  }
+  .tab-btn.active {
+    color: var(--accent-fg);
+    border-bottom-color: var(--accent);
   }
   .modal-body {
     padding: 14px 16px;
     overflow: auto;
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 12px;
+    min-height: 300px;
   }
-  .section {
+  .modal-footer {
     display: flex;
-    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-1);
+    flex-shrink: 0;
+  }
+  .banner {
+    padding: 7px 14px;
+    font-size: 11.5px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .banner.err {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .banner.ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .grid2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
     gap: 10px;
   }
-  .section-head,
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+  .inline {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .inline-between {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
   }
-  .grid2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .grid3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .inline {
-    display: flex;
-    gap: 6px;
-  }
-  .inline .dbx-input {
+  .flex1 {
     flex: 1;
+    min-width: 0;
   }
-  .inline .remote-name-input {
-    flex: 0 0 110px;
+  .divider {
+    height: 1px;
+    background: var(--border);
+    margin: 2px 0;
+  }
+  .remote-name-input {
+    width: 90px;
   }
   .remote-list {
     display: flex;
@@ -844,83 +1018,80 @@
   .remote-item {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    border-radius: 6px;
-    background: color-mix(in srgb, currentColor 6%, transparent);
-    font-size: 12px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
   }
   .remote-pick {
-    flex: 1;
-    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
     display: flex;
     align-items: center;
     gap: 8px;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    text-align: left;
     cursor: pointer;
+    min-width: 0;
+    flex: 1;
+    text-align: left;
+    font-family: inherit;
+    font-size: 11.5px;
     padding: 0;
   }
   .remote-url {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    opacity: 0.78;
-    font-family: ui-monospace, monospace;
-    font-size: 11px;
   }
   .remote-del {
-    padding: 2px 8px;
-    font-size: 11px;
+    color: var(--danger);
   }
-  .mini {
-    width: 140px;
-    padding: 4px 8px;
-    font-size: 12px;
+  .scope-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+  }
+  .scope-hint {
+    font-size: 11.5px;
+    color: var(--fg-muted);
   }
   .chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
   }
   .chips.scroll {
-    max-height: 110px;
+    max-height: 130px;
     overflow: auto;
-    padding: 6px;
-    border-radius: 6px;
-    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    padding-top: 2px;
   }
   .chip {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
     padding: 3px 8px;
-    border-radius: 5px;
-    background: color-mix(in srgb, currentColor 7%, transparent);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+    font-size: 11.5px;
+    font-family: var(--font-mono);
     cursor: pointer;
+    user-select: none;
   }
-  .banner {
-    padding: 8px 10px;
-    border-radius: 6px;
-    font-size: 12px;
-  }
-  .banner.err {
-    background: rgba(220, 38, 38, 0.14);
-    color: #ef4444;
-  }
-  .banner.ok {
-    background: rgba(22, 163, 74, 0.14);
-    color: #22c55e;
-  }
-  .multi-hint {
-    font-size: 11px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    background: color-mix(in srgb, #3b82f6 12%, transparent);
-    color: #60a5fa;
+  .chip.checked {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-fg);
   }
   .per-db-groups {
     display: flex;
@@ -928,12 +1099,13 @@
     gap: 8px;
   }
   .db-group {
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    gap: 6px;
   }
   .db-group-head {
     display: flex;
@@ -941,8 +1113,43 @@
     justify-content: space-between;
     font-size: 12px;
   }
+  .db-group-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
   .db-group-meta {
     font-size: 11px;
-    opacity: 0.65;
+    color: var(--fg-muted);
+  }
+  .multi-hint {
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  .multi-hint code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .link-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent-fg);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+    padding: 0;
+  }
+  .mini-input {
+    width: 170px;
+    height: 23px;
+    font-size: 11.5px;
+  }
+  .mini-num {
+    width: 72px;
+    font-family: var(--font-mono);
+  }
+  .unit {
+    font-size: 11.5px;
+    color: var(--fg-muted);
   }
 </style>

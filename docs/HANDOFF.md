@@ -4,11 +4,16 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.22`)
+## 1. Status Saat Ini (`v0.1.23`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.22-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.22` (Fix `git commit` Hang / Timeout 120s pada Commit Besar):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.23-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.23` (Major UX & Speed Overhaul — Anti-Slop, Sat-Set, Anti-Lemot):**
+  - **Visual & Layout:** `src/lib/theme.css` (adaptif Light & Dark DBX via `window.dbxPlugin.theme`), `src/lib/Icon.svelte` (SVG seragam 14–16px menggantikan semua emoji/unicode), header 1 baris padat, **resizable split pane** (persisted), **inline progress bar** (Log Drawer opt-in, tidak auto-buka), floating toast.
+  - **Source Control Sat-Set (`src/App.svelte`, `src/lib/pathUtils.ts`):** Baris file **nama-objek dulu** + toggle **Flat / Grouped (per schema·type)** dengan stage/unstage per grup, auto-collapse `EXTERNAL DB` (>20 file) dengan aksi cepat di header, **Optimistic Stage/Unstage queue** (`<1ms` respons UI + debounced reconcile), **Keyboard-first** (`↑↓`/`j`/`k`, `Space`/`s`, `/`, `r`, `Ctrl+Enter`/`Ctrl+Shift+Enter`), **Multi-select** (`Shift`/`Ctrl`+Click), dan in-memory workspace cache (0ms switch).
+  - **DiffViewer & Modals:** `DiffViewer.svelte` virtualized + SQL syntax highlighting (`sqlHighlight.ts`) + **Unified / Side-by-Side** + Prev/Next hunk + Stage/Discard/Copy di header; `FuzzyFinder.svelte` command palette dengan filter chip tipe objek (`typeCounts` backend) + anti-race seq guard + live SQL preview pane (`Ctrl+C` copy); `DeployModal.svelte` virtualized drift + highlighted SQL preview + auto-debounced generate; `SettingsModal.svelte` 3-tab rapi.
+  - **Speed Backend & Sync (`service.go`, `fuzzy/index.go`, `main.go`, `api.ts`):** `git.Service.Status` dipangkas 4 proses serial → 2 paralel (`status` + `remote`), `ReadIndexOIDsForPaths` scoped `<=60` path (~15ms), async fuzzy index warm-up saat startup sidecar (`<10ms` cold start), `Sync Now` skip `pg_databases` + bounded concurrency 3 query PG + pipelined apply.
+- **Sebelumnya di `v0.1.22` (Fix `git commit` Hang / Timeout 120s pada Commit Besar):**
   - **Root cause terkonfirmasi di repo nyata (`8.505` file / `8.537` loose objects):** `git commit` selesai membuat commit `3a0257ff` dalam **`< 1 detik`** (`15:37:37` → `15:37:38`), lalu memicu **`git gc --auto`** (melewati threshold default `6.700` loose objects) sehingga `exec.Command` Windows menggantung menunggu pipe stdout/stderr sampai timeout DBX `120s` (meninggalkan `.git/objects/dc/tmp_obj_P9TIjP`).
   - **Fix:**
     - `backend/internal/git/service.go`: `git -c gc.auto=0 commit -q -m <msg>` + `rev-parse --short HEAD` (juga `-c gc.auto=0` di `Pull`/`Fetch`), dan helper cepat `CurrentBranch`.
@@ -139,11 +144,9 @@ npx -y @dbx-app/plugin-cli package .
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.21` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.21-windows-x64.dbxp`, klik `↻` (Refresh Git status) → `8.505` file staged harus langsung tampil dalam **~2–3 detik** (bukan freeze di `7.700` + `805`), lalu Commit & Push backfill baseline!
-   - Uji `Sync Now` berikutnya untuk memverifikasi berjalan incremental (~20 detik) tanpa `EXT+` palsu.
-   - Uji juga Fase 4 (`↑ Deploy`): edit 1 file view/procedure/table lokal → cek diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
+1. **Uji Nyata `v0.1.23` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.23-windows-x64.dbxp`, cek tampilan Light & Dark mode, coba drag splitter, toggle Flat/Grouped, navigasi keyboard (`↑↓`, `Space` optimistic stage/unstage, `Shift+Click` multi-select, `Ctrl+Enter` commit), DiffViewer Unified/Side-by-Side, `Ctrl+K` FuzzyFinder + filter tipe + live preview, Settings 3-tab, DeployModal highlighted, dan kecepatan `Sync Now` 3-worker PG.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.21` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.23` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).
