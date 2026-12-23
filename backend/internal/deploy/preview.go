@@ -18,6 +18,12 @@ type HEADReader interface {
 	ShowFileAtHEAD(ctx context.Context, repoPath, relPath string) (string, error)
 }
 
+// BatchHEADReader optionally reads multiple HEAD blobs in a single `git cat-file --batch` call.
+type BatchHEADReader interface {
+	HEADReader
+	ReadHEADBlobs(ctx context.Context, repoPath string, relPaths []string, fn func(relPath string, data []byte)) error
+}
+
 // PreviewOptions configures SQL migration / deploy script generation.
 type PreviewOptions struct {
 	Paths           []string `json:"paths,omitempty"`
@@ -26,15 +32,28 @@ type PreviewOptions struct {
 	Branch          string   `json:"branch,omitempty"`
 }
 
+// PreviewSection maps a single drift file to its exact 1-based line range & warnings in DeployPreview.SQL.
+type PreviewSection struct {
+	Path           string   `json:"path"`
+	StartLine      int      `json:"startLine"`
+	EndLine        int      `json:"endLine"`
+	StatementCount int      `json:"statementCount"`
+	HasWarning     bool     `json:"hasWarning,omitempty"`
+	HasDestructive bool     `json:"hasDestructive,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
+}
+
 // DeployPreview contains the generated migration script and safety metadata.
 type DeployPreview struct {
-	Dialect        string   `json:"dialect"`
-	SQL            string   `json:"sql"`
-	StatementCount int      `json:"statementCount"`
-	Warnings       []string `json:"warnings"`
-	FilesIncluded  []string `json:"filesIncluded"`
-	HasDestructive bool     `json:"hasDestructive"`
-	GeneratedAt    string   `json:"generatedAt"`
+	Dialect        string           `json:"dialect"`
+	SQL            string           `json:"sql"`
+	StatementCount int              `json:"statementCount"`
+	Warnings       []string         `json:"warnings"`
+	FilesIncluded  []string         `json:"filesIncluded"`
+	Sections       []PreviewSection `json:"sections,omitempty"`
+	HasDestructive bool             `json:"hasDestructive"`
+	GeneratedAt    string           `json:"generatedAt"`
+	DurationMs     int64            `json:"durationMs"`
 }
 
 var (
@@ -52,6 +71,7 @@ func BuildDeployPreview(
 	items []DriftItem,
 	opts PreviewOptions,
 ) *DeployPreview {
+	start := time.Now()
 	selected := filterSelectedItems(items, opts.Paths)
 	ordered := make([]DriftItem, len(selected))
 	copy(ordered, selected)
@@ -63,122 +83,179 @@ func BuildDeployPreview(
 		return ordered[i].Path < ordered[j].Path
 	})
 
+	// Batch-read HEAD blobs for all modified tables in ONE git cat-file --batch call.
+	headCache := map[string]string{}
+	if batchReader, ok := head.(BatchHEADReader); ok {
+		var tablePaths []string
+		for _, item := range ordered {
+			if item.Kind == DriftModified && item.Type == ddl.TypeTable {
+				tablePaths = append(tablePaths, item.Path)
+			}
+		}
+		if len(tablePaths) > 0 {
+			_ = batchReader.ReadHEADBlobs(ctx, ws.RepoPath, tablePaths, func(relPath string, data []byte) {
+				headCache[relPath] = string(data)
+			})
+		}
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	preview := &DeployPreview{
 		Dialect:       cfg.Dialect,
 		Warnings:      []string{},
 		FilesIncluded: make([]string, 0, len(ordered)),
+		Sections:      make([]PreviewSection, 0, len(ordered)),
 		GeneratedAt:   now,
 	}
 
 	var b strings.Builder
-	b.WriteString("-- =====================================================================\n")
-	b.WriteString(fmt.Sprintf("-- DB Git Sync — Deploy / Migration Script (%s)\n", strings.ToUpper(cfg.Dialect)))
-	b.WriteString(fmt.Sprintf("-- Workspace : %s (%s)\n", ws.Name, ws.Environment))
-	if opts.Branch != "" {
-		b.WriteString(fmt.Sprintf("-- Branch    : %s\n", opts.Branch))
+	curLine := 1
+	writeStr := func(s string) {
+		b.WriteString(s)
+		curLine += strings.Count(s, "\n")
 	}
-	b.WriteString(fmt.Sprintf("-- Generated : %s\n", now))
-	b.WriteString(fmt.Sprintf("-- Objects   : %d\n", len(ordered)))
-	b.WriteString("-- NOTE      : DBX Host API (host.data:read) is read-only. Review and\n")
-	b.WriteString("--             execute in a DBX SQL Editor tab; Live sync reconciles.\n")
-	b.WriteString("-- =====================================================================\n\n")
+
+	writeStr("-- =====================================================================\n")
+	writeStr(fmt.Sprintf("-- DB Git Sync — Deploy / Migration Script (%s)\n", strings.ToUpper(cfg.Dialect)))
+	writeStr(fmt.Sprintf("-- Workspace : %s (%s)\n", ws.Name, ws.Environment))
+	if opts.Branch != "" {
+		writeStr(fmt.Sprintf("-- Branch    : %s\n", opts.Branch))
+	}
+	writeStr(fmt.Sprintf("-- Generated : %s\n", now))
+	writeStr(fmt.Sprintf("-- Objects   : %d\n", len(ordered)))
+	writeStr("-- NOTE      : DBX Host API (host.data:read) is read-only. Review and\n")
+	writeStr("--             execute in a DBX SQL Editor tab; Live sync reconciles.\n")
+	writeStr("-- =====================================================================\n\n")
 
 	if len(ordered) == 0 {
-		b.WriteString("-- No drift items selected.\n")
+		writeStr("-- No drift items selected.\n")
 		preview.SQL = b.String()
+		preview.DurationMs = time.Since(start).Milliseconds()
 		return preview
 	}
 
 	useTx := cfg.Dialect == config.DialectPostgres && opts.WrapTransaction
 	if useTx {
-		b.WriteString("BEGIN;\n\n")
+		writeStr("BEGIN;\n\n")
 	} else if cfg.Dialect == config.DialectOracle {
 		preview.Warnings = append(preview.Warnings, "Oracle DDL statements auto-commit implicitly and cannot be rolled back inside a transaction.")
 	}
 
 	for _, item := range ordered {
 		preview.FilesIncluded = append(preview.FilesIncluded, item.Path)
+		secStart := curLine
+		secStmts := 0
+		secDestructive := false
+		var secWarns []string
+
 		header := fmt.Sprintf("-- [%s] %s (%s)", strings.ToUpper(string(item.Kind)), item.Path, item.Type)
-		b.WriteString(header + "\n")
+		writeStr(header + "\n")
 
 		switch item.Kind {
 		case DriftDeleted:
 			stmt := buildDropStatement(cfg.Dialect, item)
 			if opts.IncludeDrops {
-				b.WriteString(stmt + "\n\n")
-				preview.StatementCount++
-				preview.HasDestructive = true
+				writeStr(stmt + "\n\n")
+				secStmts++
+				secDestructive = true
 			} else {
-				b.WriteString("-- [SAFETY] Destructive DROP is commented out by default.\n")
-				b.WriteString("-- " + stmt + "\n\n")
-				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Commented DROP for deleted object %s (enable 'Include destructive DROP' to uncomment).", item.Path))
+				writeStr("-- [SAFETY] Destructive DROP is commented out by default.\n")
+				writeStr("-- " + stmt + "\n\n")
+				secWarns = append(secWarns, fmt.Sprintf("Commented DROP for deleted object %s (enable 'Include destructive DROP' to uncomment).", item.Path))
 			}
 
 		case DriftAdded:
 			raw, err := os.ReadFile(ddl.AbsolutePath(ws.RepoPath, item.Path))
 			if err != nil {
-				b.WriteString(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
-				continue
+				writeStr(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
+				secWarns = append(secWarns, fmt.Sprintf("Could not read file %s: %v", item.Path, err))
+			} else {
+				stmt := formatDeployStatement(string(raw), cfg.Dialect, item.Type, true)
+				writeStr(stmt + "\n\n")
+				secStmts++
 			}
-			stmt := formatDeployStatement(string(raw), cfg.Dialect, item.Type, true)
-			b.WriteString(stmt + "\n\n")
-			preview.StatementCount++
 
 		case DriftModified:
 			raw, err := os.ReadFile(ddl.AbsolutePath(ws.RepoPath, item.Path))
 			if err != nil {
-				b.WriteString(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
-				continue
-			}
-			curSQL := string(raw)
-			if isReplaceableType(item.Type) {
-				stmt := formatDeployStatement(curSQL, cfg.Dialect, item.Type, true)
-				b.WriteString(stmt + "\n\n")
-				preview.StatementCount++
-			} else if item.Type == ddl.TypeTable {
-				diffSQL, diffStmts, diffWarns, destructive := buildTableMigration(ctx, ws.RepoPath, head, cfg.Dialect, item, curSQL, opts.IncludeDrops)
-				b.WriteString(diffSQL + "\n\n")
-				preview.StatementCount += diffStmts
-				preview.Warnings = append(preview.Warnings, diffWarns...)
-				if destructive {
-					preview.HasDestructive = true
-				}
-			} else if item.Type == ddl.TypeMaterializedView {
-				dropStmt := buildDropStatement(cfg.Dialect, item)
-				if opts.IncludeDrops {
-					b.WriteString(dropStmt + "\n")
-					preview.StatementCount++
-					preview.HasDestructive = true
-				} else {
-					b.WriteString("-- [REVIEW] Materialized view changed; DROP is commented out by default.\n")
-					b.WriteString("-- " + dropStmt + "\n")
-				}
-				b.WriteString(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
-				preview.StatementCount++
-				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Materialized view %s requires drop+recreate to apply definition changes.", item.Path))
+				writeStr(fmt.Sprintf("-- [ERROR] Could not read file: %v\n\n", err))
+				secWarns = append(secWarns, fmt.Sprintf("Could not read file %s: %v", item.Path, err))
 			} else {
-				// Indexes, sequences, types (PG) — emit safe review guidance + reference DDL.
-				b.WriteString("-- [REVIEW] Non-replaceable object modified. Verify ALTER or drop+recreate before running.\n")
-				dropStmt := buildDropStatement(cfg.Dialect, item)
-				if opts.IncludeDrops {
-					b.WriteString(dropStmt + "\n")
-					b.WriteString(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
-					preview.StatementCount += 2
-					preview.HasDestructive = true
+				curSQL := string(raw)
+				if isReplaceableType(item.Type) {
+					stmt := formatDeployStatement(curSQL, cfg.Dialect, item.Type, true)
+					writeStr(stmt + "\n\n")
+					secStmts++
+				} else if item.Type == ddl.TypeTable {
+					prevSQL, hasCached := headCache[item.Path]
+					var tableReader HEADReader
+					if !hasCached {
+						tableReader = head
+					}
+					diffSQL, diffStmts, diffWarns, destructive := buildTableMigrationWithPrev(ctx, ws.RepoPath, tableReader, prevSQL, hasCached, cfg.Dialect, item, curSQL, opts.IncludeDrops)
+					writeStr(diffSQL + "\n\n")
+					secStmts += diffStmts
+					secWarns = append(secWarns, diffWarns...)
+					if destructive {
+						secDestructive = true
+					}
+				} else if item.Type == ddl.TypeMaterializedView {
+					dropStmt := buildDropStatement(cfg.Dialect, item)
+					if opts.IncludeDrops {
+						writeStr(dropStmt + "\n")
+						secStmts++
+						secDestructive = true
+					} else {
+						writeStr("-- [REVIEW] Materialized view changed; DROP is commented out by default.\n")
+						writeStr("-- " + dropStmt + "\n")
+					}
+					writeStr(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
+					secStmts++
+					secWarns = append(secWarns, fmt.Sprintf("Materialized view %s requires drop+recreate to apply definition changes.", item.Path))
 				} else {
-					b.WriteString("-- " + dropStmt + "\n")
-					b.WriteString(commentBlock(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false)) + "\n\n")
+					writeStr("-- [REVIEW] Non-replaceable object modified. Verify ALTER or drop+recreate before running.\n")
+					dropStmt := buildDropStatement(cfg.Dialect, item)
+					if opts.IncludeDrops {
+						writeStr(dropStmt + "\n")
+						writeStr(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false) + "\n\n")
+						secStmts += 2
+						secDestructive = true
+					} else {
+						writeStr("-- " + dropStmt + "\n")
+						writeStr(commentBlock(formatDeployStatement(curSQL, cfg.Dialect, item.Type, false)) + "\n\n")
+					}
+					secWarns = append(secWarns, fmt.Sprintf("Manual review recommended for modified %s: %s", item.Type, item.Path))
 				}
-				preview.Warnings = append(preview.Warnings, fmt.Sprintf("Manual review recommended for modified %s: %s", item.Type, item.Path))
 			}
 		}
+
+		preview.StatementCount += secStmts
+		if secDestructive {
+			preview.HasDestructive = true
+		}
+		if len(secWarns) > 0 {
+			preview.Warnings = append(preview.Warnings, secWarns...)
+		}
+		secEnd := curLine - 2 // exclude trailing blank separator line
+		if secEnd < secStart {
+			secEnd = secStart
+		}
+		preview.Sections = append(preview.Sections, PreviewSection{
+			Path:           item.Path,
+			StartLine:      secStart,
+			EndLine:        secEnd,
+			StatementCount: secStmts,
+			HasWarning:     len(secWarns) > 0,
+			HasDestructive: secDestructive,
+			Warnings:       secWarns,
+		})
 	}
 
 	if useTx {
-		b.WriteString("COMMIT;\n")
+		writeStr("COMMIT;\n")
 	}
 	preview.SQL = b.String()
+	preview.DurationMs = time.Since(start).Milliseconds()
 	return preview
 }
 
@@ -371,21 +448,22 @@ func commentBlock(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// buildTableMigration performs a best-effort column-level diff against git HEAD.
-// Added columns emit safe ALTER TABLE ... ADD statements; modified/dropped columns
-// are flagged with [REVIEW] comments unless destructive drops are explicitly enabled.
-func buildTableMigration(
+// buildTableMigrationWithPrev performs a best-effort column-level diff against git HEAD.
+// Uses pre-fetched HEAD content when available (from batched `git cat-file --batch`).
+func buildTableMigrationWithPrev(
 	ctx context.Context,
 	repoPath string,
 	head HEADReader,
+	cachedPrev string,
+	hasCached bool,
 	dialect string,
 	item DriftItem,
 	curSQL string,
 	includeDrops bool,
 ) (sqlOut string, stmtCount int, warnings []string, hasDestructive bool) {
 	fq := qualifyObject(item.Schema, item.Name)
-	var prevSQL string
-	if head != nil {
+	prevSQL := cachedPrev
+	if !hasCached && head != nil {
 		if s, err := head.ShowFileAtHEAD(ctx, repoPath, item.Path); err == nil {
 			prevSQL = s
 		}

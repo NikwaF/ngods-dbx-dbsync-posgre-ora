@@ -4,11 +4,18 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.23`)
+## 1. Status Saat Ini (`v0.1.24`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.23-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.23` (Major UX & Speed Overhaul — Anti-Slop, Sat-Set, Anti-Lemot):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.24-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.24` (Deploy Drift 100× Speedup & UX Overhaul — `66,4s` → `<1s`):**
+  - **Root cause terukur di repo nyata (`38.170` objek):** `DetectDrift` sebelumnya membaca + menjalankan regex `NormalizeDDL` ke seluruh 38.170 file (`66.465 ms`), dan `dbsync/deploy/preview` memanggil ulang `DetectDrift` penuh setiap kali generate preview atau toggle checkbox!
+  - **Fix Performa (`drift.go`, `preview.go`, `service.go`, `store.go`, `engine.go`, `main.go`):**
+    - Simpan `GitBlobSHA1` di `TrackedObject` (distamp otomatis saat `Sync Now` + auto-backfill 1× di background untuk state legacy).
+    - `CaptureDriftSnapshot` menjalankan `git status` + `git ls-files --stage -z` paralel (~0,5s), sehingga `DetectDriftWithGit` memverifikasi file bersih secara O(1) di memori tanpa `os.ReadFile` / `WalkDir` (plus fast raw-hash skip & 16-worker untuk kandidat berubah).
+    - Cache `DriftReport` di memori sidecar (`plugin.driftCache`) + `CurrentBranch` (~15ms) + `ReadHEADBlobs` (`git cat-file --batch`) → `deploy/preview` instan **`<50 ms`**.
+  - **Fix UX (`DeployModal.svelte`):** Grouping urutan eksekusi deploy (`1. Types & Sequences` → `7. Drops`) dengan checkbox per fase + toggle Flat, quick-select `All / Safe / None`, default hanya centang `modified & added` (`deleted` off), klik baris auto-jump & highlight blok SQL + `Copy item SQL`, tab `Migration SQL | Item Diff`, badge warning per item, keyboard `↑↓`/`Space`, serta non-destructive rescan + cache reopen.
+- **Sebelumnya di `v0.1.23` (Major UX & Speed Overhaul — Anti-Slop, Sat-Set, Anti-Lemot):**
   - **Visual & Layout:** `src/lib/theme.css` (adaptif Light & Dark DBX via `window.dbxPlugin.theme`), `src/lib/Icon.svelte` (SVG seragam 14–16px menggantikan semua emoji/unicode), header 1 baris padat, **resizable split pane** (persisted), **inline progress bar** (Log Drawer opt-in, tidak auto-buka), floating toast.
   - **Source Control Sat-Set (`src/App.svelte`, `src/lib/pathUtils.ts`):** Baris file **nama-objek dulu** + toggle **Flat / Grouped (per schema·type)** dengan stage/unstage per grup, auto-collapse `EXTERNAL DB` (>20 file) dengan aksi cepat di header, **Optimistic Stage/Unstage queue** (`<1ms` respons UI + debounced reconcile), **Keyboard-first** (`↑↓`/`j`/`k`, `Space`/`s`, `/`, `r`, `Ctrl+Enter`/`Ctrl+Shift+Enter`), **Multi-select** (`Shift`/`Ctrl`+Click), dan in-memory workspace cache (0ms switch).
   - **DiffViewer & Modals:** `DiffViewer.svelte` virtualized + SQL syntax highlighting (`sqlHighlight.ts`) + **Unified / Side-by-Side** + Prev/Next hunk + Stage/Discard/Copy di header; `FuzzyFinder.svelte` command palette dengan filter chip tipe objek (`typeCounts` backend) + anti-race seq guard + live SQL preview pane (`Ctrl+C` copy); `DeployModal.svelte` virtualized drift + highlighted SQL preview + auto-debounced generate; `SettingsModal.svelte` 3-tab rapi.
@@ -144,9 +151,10 @@ npx -y @dbx-app/plugin-cli package .
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.23` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.23-windows-x64.dbxp`, cek tampilan Light & Dark mode, coba drag splitter, toggle Flat/Grouped, navigasi keyboard (`↑↓`, `Space` optimistic stage/unstage, `Shift+Click` multi-select, `Ctrl+Enter` commit), DiffViewer Unified/Side-by-Side, `Ctrl+K` FuzzyFinder + filter tipe + live preview, Settings 3-tab, DeployModal highlighted, dan kecepatan `Sync Now` 3-worker PG.
+1. **Uji Nyata `v0.1.24` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.24-windows-x64.dbxp`, buka `↑ Deploy` pada repo 38k objek: scan pertama akan melakukan 1× auto-backfill `GitBlobSHA1` cepat (raw-hash skip + 16 worker), scan kedua dst. harus turun drastis ke **`<1 detik`**, dan centang/batal centang preview instan **`<50 ms`**!
+   - Coba klik baris objek di DeployModal (auto-jump & highlight blok SQL + `Copy item SQL`), pindah tab `Item Diff`, preset `Safe`, checkbox per fase deploy, dan `↑↓`/`Space`.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.23` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.24` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

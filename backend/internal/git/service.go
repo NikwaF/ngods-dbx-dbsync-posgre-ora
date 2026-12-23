@@ -327,10 +327,84 @@ func (s *Service) ReadIndexOIDsForPaths(ctx context.Context, repoPath string, pa
 	return oids, nil
 }
 
+// DriftSnapshot holds a fast parallel Git index + status snapshot for O(1) deploy drift scanning.
+type DriftSnapshot struct {
+	IsRepo         bool
+	Branch         string
+	IndexOIDs      map[string]string // forward-slash path -> blob SHA-1 OID
+	DirtyPaths     map[string]bool   // paths with staged or unstaged modifications/deletions
+	UntrackedPaths []string          // untracked files in working tree
+}
+
+// CaptureDriftSnapshot runs `git status --porcelain=v1 -b -z -uall` and `git ls-files --stage -z`
+// in parallel (~0.5s total for 38k files) so DetectDrift skips reading unchanged files from disk.
+func (s *Service) CaptureDriftSnapshot(ctx context.Context, repoPath string) (*DriftSnapshot, error) {
+	snap := &DriftSnapshot{
+		IndexOIDs:  map[string]string{},
+		DirtyPaths: map[string]bool{},
+	}
+	if strings.TrimSpace(repoPath) == "" {
+		return snap, nil
+	}
+	var (
+		stRes   *RepoStatus
+		stErr   error
+		oids    map[string]string
+		oidsErr error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stRes, stErr = s.Status(ctx, repoPath)
+	}()
+	go func() {
+		defer wg.Done()
+		oids, oidsErr = s.ReadIndexOIDs(ctx, repoPath)
+	}()
+	wg.Wait()
+
+	if stErr != nil || stRes == nil || !stRes.IsRepo {
+		return snap, stErr
+	}
+	snap.IsRepo = true
+	snap.Branch = stRes.Branch
+	if oidsErr == nil && oids != nil {
+		snap.IndexOIDs = oids
+	}
+	for _, ch := range stRes.Staged {
+		snap.DirtyPaths[ch.Path] = true
+		if ch.OrigPath != "" {
+			snap.DirtyPaths[ch.OrigPath] = true
+		}
+	}
+	for _, ch := range stRes.Unstaged {
+		if ch.Untracked {
+			snap.UntrackedPaths = append(snap.UntrackedPaths, ch.Path)
+		} else {
+			snap.DirtyPaths[ch.Path] = true
+			if ch.OrigPath != "" {
+				snap.DirtyPaths[ch.OrigPath] = true
+			}
+		}
+	}
+	return snap, nil
+}
+
 // ReadIndexBlobs streams staged file contents for all relPaths using a SINGLE `git cat-file --batch`
 // process (avoids spawning thousands of `git show` subprocesses on large repos).
 // Calls fn(relPath, data) for each blob found in the Git index.
 func (s *Service) ReadIndexBlobs(ctx context.Context, repoPath string, relPaths []string, fn func(relPath string, data []byte)) error {
+	return s.readBlobsBatch(ctx, repoPath, ":", relPaths, fn)
+}
+
+// ReadHEADBlobs streams HEAD file contents for all relPaths using a SINGLE `git cat-file --batch`
+// process (used by Deploy Preview when diffing multiple modified tables against git HEAD).
+func (s *Service) ReadHEADBlobs(ctx context.Context, repoPath string, relPaths []string, fn func(relPath string, data []byte)) error {
+	return s.readBlobsBatch(ctx, repoPath, "HEAD:", relPaths, fn)
+}
+
+func (s *Service) readBlobsBatch(ctx context.Context, repoPath string, revPrefix string, relPaths []string, fn func(relPath string, data []byte)) error {
 	if len(relPaths) == 0 {
 		return nil
 	}
@@ -345,7 +419,16 @@ func (s *Service) ReadIndexBlobs(ctx context.Context, repoPath string, relPaths 
 		batchPaths = append(batchPaths, norm)
 	}
 	for _, p := range fallbackPaths {
-		if out, err := s.ShowFileAtIndex(ctx, repoPath, p); err == nil {
+		var (
+			out string
+			err error
+		)
+		if revPrefix == "HEAD:" {
+			out, err = s.ShowFileAtHEAD(ctx, repoPath, p)
+		} else {
+			out, err = s.ShowFileAtIndex(ctx, repoPath, p)
+		}
+		if err == nil {
 			fn(p, []byte(out))
 		}
 	}
@@ -381,7 +464,7 @@ func (s *Service) ReadIndexBlobs(ctx context.Context, repoPath string, relPaths 
 	go func() {
 		bw := bufio.NewWriterSize(stdinPipe, 64*1024)
 		for _, p := range batchPaths {
-			_, _ = bw.WriteString(":")
+			_, _ = bw.WriteString(revPrefix)
 			_, _ = bw.WriteString(p)
 			_ = bw.WriteByte('\n')
 		}

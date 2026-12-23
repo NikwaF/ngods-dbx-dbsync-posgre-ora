@@ -74,6 +74,38 @@ func TestDetectDriftAddedModifiedDeleted(t *testing.T) {
 	if rep.AddedCount != 1 || rep.ModifiedCount != 1 || rep.DeletedCount != 1 {
 		t.Fatalf("expected 1/1/1 drift, got added=%d modified=%d deleted=%d", rep.AddedCount, rep.ModifiedCount, rep.DeletedCount)
 	}
+
+	// Verify Git-accelerated fast path skips reading clean files whose GitBlobSHA1 matches index OID.
+	unchangedOID := ddl.GitBlobSHA1(unchangedNorm)
+	obj := st.Objects["appdb.public/tables/unchanged"]
+	obj.GitBlobSHA1 = unchangedOID
+	st.Objects["appdb.public/tables/unchanged"] = obj
+
+	fastRep, backfilled, err := DetectDriftWithGit(ws, cfg, st, &GitDriftInput{
+		IndexOIDs: map[string]string{
+			"public/tables/unchanged.sql": unchangedOID,
+			"public/views/v_sales.sql":    "changed-oid",
+		},
+		DirtyPaths: map[string]bool{
+			"public/tables/dropped_tbl.sql": true,
+		},
+		UntrackedPaths: []string{"public/functions/fn_new.sql"},
+	})
+	if err != nil {
+		t.Fatalf("DetectDriftWithGit error: %v", err)
+	}
+	if backfilled {
+		t.Fatalf("expected backfilled=false when unchanged file already had matching GitBlobSHA1")
+	}
+	if fastRep.AddedCount != 1 || fastRep.ModifiedCount != 1 || fastRep.DeletedCount != 1 {
+		t.Fatalf("expected 1/1/1 fast drift, got added=%d modified=%d deleted=%d", fastRep.AddedCount, fastRep.ModifiedCount, fastRep.DeletedCount)
+	}
+	if fastRep.FilesRead != 3 {
+		t.Fatalf("expected fast scan to skip unchanged file (FilesRead=3), got FilesRead=%d", fastRep.FilesRead)
+	}
+	if fastRep.ScanMode != "git-fast" {
+		t.Fatalf("expected scanMode=git-fast, got %q", fastRep.ScanMode)
+	}
 }
 
 func TestBuildDeployPreviewOracleAndTableDiff(t *testing.T) {

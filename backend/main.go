@@ -24,18 +24,20 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.23"
+	pluginVersion = "0.1.24"
 )
 
 type plugin struct {
-	store     *state.Store
-	engine    *dbsync.Engine
-	git       *gitpkg.Service
-	emitterMu sync.Mutex
-	emitter   *dbxpluginsdk.Emitter
-	obsMu     sync.Mutex
-	seenObs   map[uint64]struct{}
-	obsOrder  []uint64
+	store      *state.Store
+	engine     *dbsync.Engine
+	git        *gitpkg.Service
+	emitterMu  sync.Mutex
+	emitter    *dbxpluginsdk.Emitter
+	obsMu      sync.Mutex
+	seenObs    map[uint64]struct{}
+	obsOrder   []uint64
+	driftMu    sync.RWMutex
+	driftCache map[string]*deploy.DriftReport
 }
 
 func newPlugin() (*plugin, error) {
@@ -52,7 +54,12 @@ func newPlugin() (*plugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &plugin{store: store, git: gitpkg.NewService(), seenObs: map[uint64]struct{}{}}
+	p := &plugin{
+		store:      store,
+		git:        gitpkg.NewService(),
+		seenObs:    map[uint64]struct{}{},
+		driftCache: map[string]*deploy.DriftReport{},
+	}
 	p.engine = dbsync.NewEngine(store, p.onDebouncedDDL)
 
 	// Warm fuzzy indexes from persisted state asynchronously so sidecar cold-start is instant (<10ms).
@@ -1130,23 +1137,39 @@ func (p *plugin) Handle(
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
-		report, err := deploy.DetectDrift(ws, cfg, st)
-		if err != nil {
-			return nil, dbxpluginsdk.NewError(-32000, err.Error())
-		}
+		ctx := context.Background()
+		snap, _ := p.git.CaptureDriftSnapshot(ctx, ws.RepoPath)
+		var gitIn *deploy.GitDriftInput
 		branch := ""
 		var guard map[string]any
-		if gitSt, gerr := p.git.Status(context.Background(), ws.RepoPath); gerr == nil && gitSt.IsRepo {
-			branch = gitSt.Branch
-			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, gitSt.Branch)
+		if snap != nil && snap.IsRepo {
+			gitIn = &deploy.GitDriftInput{
+				IndexOIDs:      snap.IndexOIDs,
+				DirtyPaths:     snap.DirtyPaths,
+				UntrackedPaths: snap.UntrackedPaths,
+			}
+			branch = snap.Branch
+			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, branch)
 			guard = map[string]any{
 				"blocked":  blocked,
 				"warnOnly": warnOnly,
 				"pattern":  pat,
 				"env":      ws.Environment,
-				"branch":   gitSt.Branch,
+				"branch":   branch,
 			}
 		}
+		report, backfilled, err := deploy.DetectDriftWithGit(ws, cfg, st, gitIn)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		if backfilled {
+			go func() {
+				_ = p.store.SaveState(st)
+			}()
+		}
+		p.driftMu.Lock()
+		p.driftCache[ws.ID] = report
+		p.driftMu.Unlock()
 		return map[string]any{
 			"report":      report,
 			"branch":      branch,
@@ -1167,28 +1190,46 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		st, err := p.store.LoadState(ws.ID)
-		if err != nil {
-			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		ctx := context.Background()
+		p.driftMu.RLock()
+		report := p.driftCache[ws.ID]
+		p.driftMu.RUnlock()
+		if report == nil {
+			st, err := p.store.LoadState(ws.ID)
+			if err != nil {
+				return nil, dbxpluginsdk.NewError(-32000, err.Error())
+			}
+			snap, _ := p.git.CaptureDriftSnapshot(ctx, ws.RepoPath)
+			var gitIn *deploy.GitDriftInput
+			if snap != nil && snap.IsRepo {
+				gitIn = &deploy.GitDriftInput{
+					IndexOIDs:      snap.IndexOIDs,
+					DirtyPaths:     snap.DirtyPaths,
+					UntrackedPaths: snap.UntrackedPaths,
+				}
+			}
+			var derr error
+			report, _, derr = deploy.DetectDriftWithGit(ws, cfg, st, gitIn)
+			if derr != nil {
+				return nil, dbxpluginsdk.NewError(-32000, derr.Error())
+			}
+			p.driftMu.Lock()
+			p.driftCache[ws.ID] = report
+			p.driftMu.Unlock()
 		}
-		report, err := deploy.DetectDrift(ws, cfg, st)
-		if err != nil {
-			return nil, dbxpluginsdk.NewError(-32000, err.Error())
-		}
-		branch := ""
+		branch, _ := p.git.CurrentBranch(ctx, ws.RepoPath)
 		var guard map[string]any
-		if gitSt, gerr := p.git.Status(context.Background(), ws.RepoPath); gerr == nil && gitSt.IsRepo {
-			branch = gitSt.Branch
-			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, gitSt.Branch)
+		if branch != "" {
+			blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, branch)
 			guard = map[string]any{
 				"blocked":  blocked,
 				"warnOnly": warnOnly,
 				"pattern":  pat,
 				"env":      ws.Environment,
-				"branch":   gitSt.Branch,
+				"branch":   branch,
 			}
 		}
-		preview := deploy.BuildDeployPreview(context.Background(), ws, cfg, p.git, report.Items, deploy.PreviewOptions{
+		preview := deploy.BuildDeployPreview(ctx, ws, cfg, p.git, report.Items, deploy.PreviewOptions{
 			Paths:           req.Paths,
 			IncludeDrops:    req.IncludeDrops,
 			WrapTransaction: req.WrapTransaction,

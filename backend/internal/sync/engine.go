@@ -616,8 +616,16 @@ func (e *Engine) ApplySnapshotWithOrigin(
 
 		// Skip disk write when content hash matches AND file still exists on disk.
 		if existed && prev.ContentHash == hash && prev.RelativePath == relPath && fileExists(absPath) {
+			updatedPrev := false
 			if obj.Fingerprint != "" && prev.Fingerprint != obj.Fingerprint {
 				prev.Fingerprint = obj.Fingerprint
+				updatedPrev = true
+			}
+			if prev.GitBlobSHA1 == "" {
+				prev.GitBlobSHA1 = ddl.GitBlobSHA1(normDDL)
+				updatedPrev = true
+			}
+			if updatedPrev {
 				prev.UpdatedAtMs = nowMs
 				st.Objects[key] = prev
 				stateChanged = true
@@ -644,6 +652,7 @@ func (e *Engine) ApplySnapshotWithOrigin(
 						RelativePath: relPath,
 						Fingerprint:  obj.Fingerprint,
 						ContentHash:  hash,
+						GitBlobSHA1:  ddl.GitBlobSHA1(normDDL),
 						UpdatedAtMs:  nowMs,
 					}
 					stateChanged = true
@@ -706,19 +715,21 @@ func (e *Engine) ApplySnapshotWithOrigin(
 			content: []byte(normDDL),
 		})
 
+		blobSHA1 := ddl.GitBlobSHA1(normDDL)
 		st.Objects[key] = state.TrackedObject{
 			Key:          key,
 			Ref:          obj.Ref,
 			RelativePath: relPath,
 			Fingerprint:  obj.Fingerprint,
 			ContentHash:  hash,
+			GitBlobSHA1:  blobSHA1,
 			UpdatedAtMs:  nowMs,
 		}
 		if origin == OriginExternal {
 			attr.External[relPath] = state.ExternalEntry{
 				RelativePath: relPath,
 				Hash:         hash,
-				GitBlobSHA1:  ddl.GitBlobSHA1(normDDL),
+				GitBlobSHA1:  blobSHA1,
 				Deleted:      false,
 				ObjectKey:    key,
 				UpdatedAtMs:  nowMs,

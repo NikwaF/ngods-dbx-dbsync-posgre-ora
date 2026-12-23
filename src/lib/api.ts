@@ -157,6 +157,9 @@ export interface DriftItem {
   expectedHash?: string;
   localHash?: string;
   reason?: string;
+  replaceable?: boolean;
+  deployOrder?: number;
+  phase?: string;
 }
 
 export interface DriftReport {
@@ -167,6 +170,18 @@ export interface DriftReport {
   deletedCount: number;
   items: DriftItem[];
   durationMs: number;
+  scanMode?: "git-fast" | "git-backfill" | "full-disk";
+  filesRead?: number;
+}
+
+export interface PreviewSection {
+  path: string;
+  startLine: number;
+  endLine: number;
+  statementCount: number;
+  hasWarning?: boolean;
+  hasDestructive?: boolean;
+  warnings?: string[];
 }
 
 export interface DeployPreview {
@@ -175,8 +190,10 @@ export interface DeployPreview {
   statementCount: number;
   warnings: string[];
   filesIncluded: string[];
+  sections?: PreviewSection[];
   hasDestructive: boolean;
   generatedAt: string;
+  durationMs?: number;
 }
 
 export const ALL_OBJECT_TYPES = [

@@ -21,6 +21,7 @@ type TrackedObject struct {
 	RelativePath string        `json:"relativePath"`
 	Fingerprint  string        `json:"fingerprint,omitempty"`
 	ContentHash  string        `json:"contentHash"`
+	GitBlobSHA1  string        `json:"gitBlobSha1,omitempty"`
 	UpdatedAtMs  int64         `json:"updatedAtMs"`
 }
 
