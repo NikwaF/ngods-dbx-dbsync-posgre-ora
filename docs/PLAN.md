@@ -143,7 +143,7 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.19`)
+### Selesai (`v0.1.0` → `v0.1.20`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -159,7 +159,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.19`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.20`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -176,6 +176,7 @@ DBX Desktop (Host)
   - `v0.1.17`: **Changeset Attribution (`My Changeset` vs `External DB Updates`)**: penyimpanan atribusi lokal terpisah di `DBX_PLUGIN_DATA_DIR/attribution/<ws>.json` (tidak pernah di-commit & tidak membebani state JSON besar), proteksi konflik saat `Sync Now` (tidak menimpa file `My Changeset`, badge `CONFLICT` + alasan `modified_in_both`/`added_in_both`/`dropped_in_db`), deteksi `EXT+` (`mine_on_external`) termasuk pemisahan index vs working tree saat sudah ter-stage, `Stage All` eksklusif `My Changeset`, peringatan commit jika file External ter-stage (kecuali initial bootstrap tanpa `HEAD`), `Discard External` & `Discard External & Pull` dengan invalidasi fingerprint state lokal, serta batching path Git per `100` file untuk Windows.
   - `v0.1.18`: **Fix Sync Now 585s (`pg_routines` & `oti · pg_columns` pagination bug)**: ganti `offset = (page - 1) * PAGE_SIZE` menjadi cursor aktual `offset += rows.length` (mencegah ribuan baris terlewati saat DBX memotong hasil berdasarkan byte size), naikkan `MAX_PAGES` `40 -> 200` (`1.000.000` baris kolom / `100.000` routine), batasi `pg_routines` ke `MaxRows: 500` dengan `LIMIT` page 1 + subquery deferred `pg_get_functiondef(s.oid)` + tiebreaker `p.oid`, serta chunk selective `changedRefs` per `200` objek (threshold full-catalog `200 -> 2000`) + flush tabel per triplet (`columns -> constraints -> comments`).
   - `v0.1.19`: **Fix tabrakan nama file overloaded PG (`EXT+` palsu di `MY CHANGESET`)**: tambahkan suffix hash SHA-256 8-char saat signature `> 64` karakter (`strings.TrimRight(s[:55], "_") + "_" + hash8`) di `ddl/mapper.go`, deteksi overload lintas chunk (`st.Objects` + `fpBuf`) di `sync/engine.go`, dan hanya tandai `Deleted: true` di `attr.External` saat file lama yang di-rename benar-benar berhasil dihapus dari disk.
+  - `v0.1.20`: **Git terminal-speed (`Stage`/`Unstage`/`Discard`/`annotateGitStatus`)**: ganti loop batch `100` path (`86` proses `git add` -> timeout `120s`) dengan **1 proses tunggal** `--pathspec-from-file=- --pathspec-file-nul` via `stdin` (1× tulis `.git/index`, bebas limit command-line Windows), ganti loop `git show :path` di `annotateGitStatus` dengan **1 proses `git cat-file --batch`** streaming + 8-worker parallel disk hash untuk unstaged external, dan shortcut `git add -A` di UI saat semua unstaged berada di 1 grup yang sama.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
@@ -204,6 +205,6 @@ DBX Desktop (Host)
    - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
 
 ### Roadmap Berikutnya (Opsional)
-1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.19` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.20` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
 2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
 3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

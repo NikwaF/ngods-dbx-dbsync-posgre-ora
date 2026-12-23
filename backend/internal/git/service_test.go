@@ -114,3 +114,74 @@ func TestRemoteManagement(t *testing.T) {
 		t.Fatalf("expected no remotes after remove, got %+v err=%v", remotes, err)
 	}
 }
+
+func TestPathspecSingleProcessAndReadIndexBlobs(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	svc := NewService()
+
+	if err := svc.Init(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = svc.run(ctx, repo, "config", "user.email", "test@example.com")
+	_, _, _ = svc.run(ctx, repo, "config", "user.name", "DBSync Test")
+
+	relA := "mcgdata/procedures/excelgen$setbindvariable.sql"
+	relB := "mcgdata/views/v_with space.sql"
+	contentA := "CREATE PROCEDURE excelgen$setbindvariable AS BEGIN NULL; END;\n"
+	contentB := "CREATE VIEW v_space AS SELECT 1;\n"
+	for rel, content := range map[string]string{relA: contentA, relB: contentB} {
+		abs := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stage both (special chars '$' and space) in a single pathspec-from-file process.
+	if err := svc.Stage(ctx, repo, []string{relA, relB}); err != nil {
+		t.Fatalf("Stage failed: %v", err)
+	}
+	st, err := svc.Status(ctx, repo)
+	if err != nil || len(st.Staged) != 2 {
+		t.Fatalf("expected 2 staged files, got %+v err=%v", st, err)
+	}
+
+	// ReadIndexBlobs via single `git cat-file --batch` (including 1 missing path).
+	got := map[string]string{}
+	if err := svc.ReadIndexBlobs(ctx, repo, []string{relA, "does/not/exist.sql", relB}, func(p string, data []byte) {
+		got[p] = string(data)
+	}); err != nil {
+		t.Fatalf("ReadIndexBlobs failed: %v", err)
+	}
+	if len(got) != 2 || got[relA] != contentA || got[relB] != contentB {
+		t.Fatalf("unexpected ReadIndexBlobs result: %+v", got)
+	}
+
+	// Unstage single path via pathspec-from-file (works even before initial commit).
+	if err := svc.Unstage(ctx, repo, []string{relB}); err != nil {
+		t.Fatalf("Unstage failed: %v", err)
+	}
+	st, _ = svc.Status(ctx, repo)
+	if len(st.Staged) != 1 || len(st.Unstaged) != 1 {
+		t.Fatalf("expected 1 staged + 1 unstaged after Unstage, got staged=%d unstaged=%d", len(st.Staged), len(st.Unstaged))
+	}
+
+	// Commit relA, modify it, then Discard via pathspec-from-file.
+	if _, err := svc.Commit(ctx, repo, "feat: initial"); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	absA := filepath.Join(repo, filepath.FromSlash(relA))
+	if err := os.WriteFile(absA, []byte("MODIFIED\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Discard(ctx, repo, []string{relA}, false); err != nil {
+		t.Fatalf("Discard failed: %v", err)
+	}
+	restored, _ := os.ReadFile(absA)
+	if strings.ReplaceAll(string(restored), "\r\n", "\n") != contentA {
+		t.Fatalf("expected restored content %q, got %q", contentA, string(restored))
+	}
+}

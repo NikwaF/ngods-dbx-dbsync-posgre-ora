@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.19"
+	pluginVersion = "0.1.20"
 )
 
 type plugin struct {
@@ -1258,27 +1258,47 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 		return
 	}
 	dirtyPaths := make(map[string]bool, len(st.Staged)+len(st.Unstaged))
+
+	// Batch-read all staged external index blobs in ONE `git cat-file --batch` call.
+	var stagedCheckPaths []string
+	stagedIdxByPath := map[string][]int{}
 	for i := range st.Staged {
 		ch := &st.Staged[i]
 		dirtyPaths[ch.Path] = true
+		ch.Origin = "mine"
 		if ext, ok := attr.External[ch.Path]; ok {
 			if ext.Deleted && ch.Status == "D" {
 				ch.Origin = "external"
 				continue
 			}
 			if !ext.Deleted && ext.Hash != "" {
-				if idxContent, ierr := p.git.ShowFileAtIndex(ctx, ws.RepoPath, ch.Path); ierr == nil {
-					if ddl.HashDDL(idxContent) == ext.Hash {
-						ch.Origin = "external"
-					} else {
-						ch.Origin = "mine_on_external"
-					}
-					continue
+				if _, seen := stagedIdxByPath[ch.Path]; !seen {
+					stagedCheckPaths = append(stagedCheckPaths, ch.Path)
 				}
+				stagedIdxByPath[ch.Path] = append(stagedIdxByPath[ch.Path], i)
 			}
 		}
-		ch.Origin = "mine"
 	}
+	if len(stagedCheckPaths) > 0 {
+		_ = p.git.ReadIndexBlobs(ctx, ws.RepoPath, stagedCheckPaths, func(relPath string, data []byte) {
+			ext := attr.External[relPath]
+			origin := "mine_on_external"
+			if ddl.HashDDL(string(data)) == ext.Hash {
+				origin = "external"
+			}
+			for _, idx := range stagedIdxByPath[relPath] {
+				st.Staged[idx].Origin = origin
+			}
+		})
+	}
+
+	// Collect unstaged external files that need disk hashing and hash them in parallel (8 workers).
+	type unstagedCheck struct {
+		idx     int
+		absPath string
+		extHash string
+	}
+	var unstagedChecks []unstagedCheck
 	for i := range st.Unstaged {
 		ch := &st.Unstaged[i]
 		dirtyPaths[ch.Path] = true
@@ -1298,20 +1318,36 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 				continue
 			}
 			if ext.Hash != "" {
-				if data, rerr := os.ReadFile(absPath); rerr == nil {
-					if ddl.HashDDL(string(data)) == ext.Hash {
-						ch.Origin = "external"
-					} else {
-						ch.Origin = "mine_on_external"
-					}
-					continue
-				}
-				// External file was subsequently deleted locally by user.
 				ch.Origin = "mine_on_external"
+				unstagedChecks = append(unstagedChecks, unstagedCheck{idx: i, absPath: absPath, extHash: ext.Hash})
 				continue
 			}
 		}
 		ch.Origin = "mine"
+	}
+	if len(unstagedChecks) > 0 {
+		workers := 8
+		if len(unstagedChecks) < workers {
+			workers = len(unstagedChecks)
+		}
+		jobs := make(chan unstagedCheck, len(unstagedChecks))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range jobs {
+					if data, rerr := os.ReadFile(item.absPath); rerr == nil && ddl.HashDDL(string(data)) == item.extHash {
+						st.Unstaged[item.idx].Origin = "external"
+					}
+				}
+			}()
+		}
+		for _, item := range unstagedChecks {
+			jobs <- item
+		}
+		close(jobs)
+		wg.Wait()
 	}
 
 	// Auto-prune attribution entries that are no longer dirty (committed, discarded, or pulled).

@@ -1,14 +1,17 @@
 package git
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -61,6 +64,10 @@ func NewService() *Service {
 }
 
 func (s *Service) run(ctx context.Context, dir string, args ...string) (string, string, error) {
+	return s.runWithStdin(ctx, dir, nil, args...)
+}
+
+func (s *Service) runWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, string, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.timeout)
@@ -70,6 +77,9 @@ func (s *Service) run(ctx context.Context, dir string, args ...string) (string, 
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	// Prevent interactive terminal prompts from hanging inside the sidecar.
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
@@ -77,6 +87,15 @@ func (s *Service) run(ctx context.Context, dir string, args ...string) (string, 
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+func nulPathspec(paths []string) []byte {
+	var b bytes.Buffer
+	for _, p := range paths {
+		b.WriteString(filepath.ToSlash(p))
+		b.WriteByte(0)
+	}
+	return b.Bytes()
 }
 
 // Status reads branch, ahead/behind, and staged/unstaged file lists.
@@ -240,6 +259,101 @@ func (s *Service) ShowFileAtIndex(ctx context.Context, repoPath, relPath string)
 	return out, nil
 }
 
+// ReadIndexBlobs streams staged file contents for all relPaths using a SINGLE `git cat-file --batch`
+// process (avoids spawning thousands of `git show` subprocesses on large repos).
+// Calls fn(relPath, data) for each blob found in the Git index.
+func (s *Service) ReadIndexBlobs(ctx context.Context, repoPath string, relPaths []string, fn func(relPath string, data []byte)) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	var batchPaths []string
+	var fallbackPaths []string
+	for _, p := range relPaths {
+		norm := filepath.ToSlash(p)
+		if strings.ContainsAny(norm, "\r\n") {
+			fallbackPaths = append(fallbackPaths, norm)
+			continue
+		}
+		batchPaths = append(batchPaths, norm)
+	}
+	for _, p := range fallbackPaths {
+		if out, err := s.ShowFileAtIndex(ctx, repoPath, p); err == nil {
+			fn(p, []byte(out))
+		}
+	}
+	if len(batchPaths) == 0 {
+		return nil
+	}
+
+	batchCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(batchCtx, "git", "cat-file", "--batch")
+	if repoPath != "" {
+		cmd.Dir = repoPath
+	}
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		return err
+	}
+
+	// Write queries asynchronously to prevent stdin/stdout pipe deadlocks on thousands of paths.
+	go func() {
+		bw := bufio.NewWriterSize(stdinPipe, 64*1024)
+		for _, p := range batchPaths {
+			_, _ = bw.WriteString(":")
+			_, _ = bw.WriteString(p)
+			_ = bw.WriteByte('\n')
+		}
+		_ = bw.Flush()
+		_ = stdinPipe.Close()
+	}()
+
+	br := bufio.NewReaderSize(stdoutPipe, 64*1024)
+	for _, p := range batchPaths {
+		line, rerr := br.ReadString('\n')
+		if rerr != nil {
+			break
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasSuffix(line, " missing") || line == "" {
+			continue
+		}
+		parts := strings.Fields(line)
+		if len(parts) < 3 {
+			continue
+		}
+		size, serr := strconv.ParseInt(parts[2], 10, 64)
+		if serr != nil || size < 0 {
+			continue
+		}
+		buf := make([]byte, size)
+		if _, rerr := io.ReadFull(br, buf); rerr != nil {
+			break
+		}
+		// Consume trailing LF after object content.
+		_, _ = br.ReadByte()
+		fn(p, buf)
+	}
+
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("git cat-file --batch failed: %s", strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
 func formatNewFileDiff(relPath, content string) string {
 	norm := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
@@ -260,9 +374,8 @@ func formatNewFileDiff(relPath, content string) string {
 	return b.String()
 }
 
-const gitPathBatchSize = 100
-
-// Stage adds specified paths (or all when paths is empty), batching large path slices for Windows.
+// Stage adds specified paths (or all when paths is empty) in a SINGLE git process
+// using --pathspec-from-file=- --pathspec-file-nul (1 index write, no Windows cmdline limit).
 func (s *Service) Stage(ctx context.Context, repoPath string, paths []string) error {
 	stageCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
@@ -272,48 +385,35 @@ func (s *Service) Stage(ctx context.Context, repoPath string, paths []string) er
 		}
 		return nil
 	}
-	for i := 0; i < len(paths); i += gitPathBatchSize {
-		end := i + gitPathBatchSize
-		if end > len(paths) {
-			end = len(paths)
-		}
-		args := append([]string{"add", "--"}, paths[i:end]...)
-		if _, stderr, err := s.run(stageCtx, repoPath, args...); err != nil {
-			return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
-		}
+	if _, stderr, err := s.runWithStdin(stageCtx, repoPath, nulPathspec(paths), "add", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
 	}
 	return nil
 }
 
-// Unstage removes paths from the index (or all staged files when paths is empty).
+// Unstage removes paths from the index (or all staged files when paths is empty) in a SINGLE git process.
 func (s *Service) Unstage(ctx context.Context, repoPath string, paths []string) error {
+	unstageCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
 	if len(paths) == 0 {
 		// Works both with and without an initial commit.
-		if _, stderr, err := s.run(ctx, repoPath, "reset", "-q", "HEAD", "--"); err != nil {
-			if _, stderr2, err2 := s.run(ctx, repoPath, "rm", "--cached", "-r", "-q", "--", "."); err2 != nil {
+		if _, stderr, err := s.run(unstageCtx, repoPath, "reset", "-q", "HEAD", "--"); err != nil {
+			if _, stderr2, err2 := s.run(unstageCtx, repoPath, "rm", "--cached", "-r", "-q", "--", "."); err2 != nil {
 				return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
 			}
 		}
 		return nil
 	}
-	for i := 0; i < len(paths); i += gitPathBatchSize {
-		end := i + gitPathBatchSize
-		if end > len(paths) {
-			end = len(paths)
-		}
-		chunk := paths[i:end]
-		args := append([]string{"reset", "-q", "HEAD", "--"}, chunk...)
-		if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
-			rmArgs := append([]string{"rm", "--cached", "-r", "-q", "--"}, chunk...)
-			if _, stderr2, err2 := s.run(ctx, repoPath, rmArgs...); err2 != nil {
-				return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
-			}
+	spec := nulPathspec(paths)
+	if _, stderr, err := s.runWithStdin(unstageCtx, repoPath, spec, "reset", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		if _, stderr2, err2 := s.runWithStdin(unstageCtx, repoPath, spec, "rm", "--cached", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"); err2 != nil {
+			return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
 		}
 	}
 	return nil
 }
 
-// Discard restores tracked files or removes untracked files, batching large path slices for Windows.
+// Discard restores tracked files in a SINGLE git process or removes untracked files directly.
 func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, untracked bool) error {
 	if len(paths) == 0 {
 		return errors.New("paths required for discard")
@@ -330,15 +430,10 @@ func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, 
 		}
 		return nil
 	}
-	for i := 0; i < len(paths); i += gitPathBatchSize {
-		end := i + gitPathBatchSize
-		if end > len(paths) {
-			end = len(paths)
-		}
-		args := append([]string{"checkout", "--"}, paths[i:end]...)
-		if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
-			return fmt.Errorf("git discard failed: %s", strings.TrimSpace(stderr))
-		}
+	discardCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	if _, stderr, err := s.runWithStdin(discardCtx, repoPath, nulPathspec(paths), "checkout", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		return fmt.Errorf("git discard failed: %s", strings.TrimSpace(stderr))
 	}
 	return nil
 }

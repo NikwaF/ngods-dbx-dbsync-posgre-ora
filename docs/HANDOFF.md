@@ -4,11 +4,17 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.19`)
+## 1. Status Saat Ini (`v0.1.20`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.19-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.19` (Fix Overload Filename Collision & Fake `EXT+`):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.20-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.20` (Git Terminal-Speed untuk Repo Besar):**
+  - `backend/internal/git/service.go`: `Stage`, `Unstage`, dan `Discard` sekarang memakai **`--pathspec-from-file=- --pathspec-file-nul`** via `stdin` (1 proses `git`, 1× tulis `.git/index`, bebas timeout 86× `git add` & bebas limit command line Windows).
+  - `ReadIndexBlobs`: 1 proses `git cat-file --batch` streaming (menggantikan `8.505× git show :path` di `annotateGitStatus`).
+  - `backend/main.go`: `annotateGitStatus` memakai `ReadIndexBlobs` + 8-worker parallel `os.ReadFile` untuk hash file unstaged external.
+  - `src/App.svelte`: shortcut `[]` (`git add -A`) saat semua file unstaged berada di 1 grup yang sama.
+  - Test baru: `TestPathspecSingleProcessAndReadIndexBlobs` (`service_test.go`).
+- **Sebelumnya di `v0.1.19` (Fix Overload Filename Collision & Fake `EXT+`):**
   - **Root cause terkonfirmasi di `mcgdata` + `oti` (`24` path tabrakan):**
     1. `17` path akibat `sanitizeSignature` memotong signature `> 64` char tanpa hash (mis. `excelgen$setbindvariable` 3 overload, `generate_otp_prop_hgjual2` 2 overload), sehingga overload ke-2 menimpa file overload ke-1 dan memicu false-positive `EXT+` di `MY CHANGESET`.
     2. `4` path akibat overload terpisah di chunk `180 KB` berbeda (`insert_acost_dc`, `tambahplu_efektif53`, `transfer_rak_cid_nonsewa`, `trf_listing_fee_igr`).
@@ -112,15 +118,17 @@ npx -y @dbx-app/plugin-cli package .
 9. **Escaping `%` di Go `fmt.Sprintf`:** Di query SQL dengan `LIKE 'SYS_C%%'`, selalu gunakan `%%`.
 10. **Byte-size truncation pagination trap (DBX `host.data:read`):** DBX bisa mengembalikan `< maxRows` (mis. `977` dari `5000` pada `pg_routines`) dengan `truncated: true`. **Jangan pernah** pakai `offset = (page - 1) * PAGE_SIZE` — selalu gunakan cursor aktual `offset += rows.length`, dan terapkan `LIMIT pageSize` di page 1 untuk query PG berbiaya tinggi seperti `pg_get_functiondef`.
 11. **Overload filename collision trap:** Jangan memotong signature PG panjang tanpa suffix hash (bisa menimpa overload berbeda dan memicu false-positive `EXT+`), dan selalu hitung jumlah key unik routine lintas chunk (`st.Objects` + `fpBuf`).
+12. **Large-repo Git index lock trap:** Jangan pernah loop `git add`/`reset`/`checkout` per batch `100` path atau loop `git show :path` per file di Windows NTFS (~38k file). Selalu gunakan `--pathspec-from-file=- --pathspec-file-nul` (1 proses) dan `git cat-file --batch` (1 proses).
 
 ---
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.19` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.19-windows-x64.dbxp`, jalankan `Sync Now` untuk memverifikasi `21` collision overloaded PG (`17` signature panjang + `4` lintas chunk) sudah terpisah ke file unik tanpa `EXT+` palsu, dan uji `Sync Now` ke-2 berjalan incremental (~20 detik).
+1. **Uji Nyata `v0.1.20` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.20-windows-x64.dbxp`, coba `Stage External` pada `8.505` file → seharusnya selesai dalam hitungan detik (bukan timeout `120s`), dan `refreshGitStatus()` langsung tampil mulus.
+   - Uji `Sync Now` untuk memverifikasi `21` collision overloaded PG (`17` signature panjang + `4` lintas chunk) sudah terpisah ke file unik tanpa `EXT+` palsu, dan `Sync Now` ke-2 berjalan incremental (~20 detik).
    - Uji juga Fase 4 (`↑ Deploy`): edit 1 file view/procedure/table lokal → cek diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.19` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.20` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

@@ -1170,7 +1170,7 @@
                         class="mini-action"
                         type="button"
                         disabled={gitBusy}
-                        onclick={() => stagePaths(mineUnstagedAll.map((f) => f.path))}
+                        onclick={() => stagePaths(externalUnstagedAll.length === 0 ? [] : mineUnstagedAll.map((f) => f.path))}
                         title="Stage only My Changeset files (excludes External DB Updates)"
                       >
                         Stage All
@@ -1193,7 +1193,7 @@
                     class="mini-action"
                     type="button"
                     disabled={gitBusy}
-                    onclick={() => stagePaths(externalUnstagedAll.map((f) => f.path))}
+                    onclick={() => stagePaths(mineUnstagedAll.length === 0 ? [] : externalUnstagedAll.map((f) => f.path))}
                     title="Deliberately stage External DB Updates"
                   >
                     Stage External
