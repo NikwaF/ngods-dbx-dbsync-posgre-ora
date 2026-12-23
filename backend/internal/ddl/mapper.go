@@ -1,6 +1,8 @@
 package ddl
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -73,7 +75,8 @@ func sanitizeSignature(sig string, lowercase bool) string {
 	s = reMultiUnderscore.ReplaceAllString(s, "_")
 	s = strings.Trim(s, "_")
 	if len(s) > 64 {
-		s = s[:64]
+		sum := sha256.Sum256([]byte(s))
+		s = strings.TrimRight(s[:55], "_") + "_" + hex.EncodeToString(sum[:4])
 	}
 	return s
 }

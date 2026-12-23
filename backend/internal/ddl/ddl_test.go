@@ -155,4 +155,28 @@ func TestRelativePath(t *testing.T) {
 	if got := RelativePath(ref, "", true, false, true); got != "app/public/functions/fn_calc.sql" {
 		t.Fatalf("unexpected multi-db path: %s", got)
 	}
+
+	// Long overloaded signatures sharing an identical 64-char prefix must produce distinct filenames.
+	refA := ObjectRef{
+		Database:  "mcgdata",
+		Schema:    "mcgdata",
+		Type:      TypeProcedure,
+		Name:      "excelgen$setbindvariable",
+		Signature: `IN p_ctxid "excelgen$ctxhandle", IN p_sheetid "excelgen$sheethandle", IN p_bindname text, IN p_bindvalue double precision`,
+	}
+	refB := ObjectRef{
+		Database:  "mcgdata",
+		Schema:    "mcgdata",
+		Type:      TypeProcedure,
+		Name:      "excelgen$setbindvariable",
+		Signature: `IN p_ctxid "excelgen$ctxhandle", IN p_sheetid "excelgen$sheethandle", IN p_bindname text, IN p_bindvalue text`,
+	}
+	pathA := RelativePath(refA, "", true, true, true)
+	pathB := RelativePath(refB, "", true, true, true)
+	if pathA == pathB {
+		t.Fatalf("expected distinct paths for long overloaded signatures, both got: %s", pathA)
+	}
+	if got := sanitizeSignature(refA.Signature, true); len(got) > 64 {
+		t.Fatalf("expected truncated signature <= 64 chars, got len=%d (%s)", len(got), got)
+	}
 }

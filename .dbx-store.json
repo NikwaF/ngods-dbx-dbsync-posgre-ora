@@ -3,7 +3,7 @@
   "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "v0.1.16: Added Phase 4 2-Way Drift Detection & Deploy Preview (Git -> DB migration SQL generator with column-level table diffs, Oracle PL/SQL '/' terminators, Branch-Env Guard, safe commented DROP default, and migrations/ export), cross-platform OS keyring support (Windows, macOS Keychain, Linux libsecret), and cross-platform CI build matrix.",
+  "releaseNotes": "v0.1.19: Added Changeset Attribution (My Changeset vs External DB Updates with local per-device tracking, EXT/EXT+/CONFLICT guards, Stage All scoped to My Changeset, and Discard External & Pull), fixed PostgreSQL byte-size truncation cursor pagination & selective batching for giant schemas (pg_routines 500/page + deferred pg_get_functiondef), and fixed overloaded routine filename collisions (>64-char SHA-256 suffix + cross-chunk detection). Includes Phase 4 2-Way Drift Detection & Deploy Preview.",
   "tags": [
     "git",
     "schema",

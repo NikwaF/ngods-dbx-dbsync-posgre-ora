@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.16"
+	pluginVersion = "0.1.19"
 )
 
 type plugin struct {
@@ -303,9 +303,10 @@ func (p *plugin) Handle(
 				"steps":          []dbsync.QueryStep{},
 			}, nil
 		}
-		// If many objects changed (e.g. initial sync or first run populating fingerprints),
-		// fall back to batched full catalog queries instead of huge IN/OR clauses.
-		useFull := len(changedRefs) > 200
+		// If many objects changed (e.g. initial sync or >2000 objects), fall back to batched
+		// full catalog queries. Smaller deltas (<=2000) use chunked selective IN-lists so
+		// e.g. 865 changed tables don't trigger a full 200k-column table dump.
+		useFull := len(changedRefs) > 2000
 		var steps []dbsync.QueryStep
 		if !useFull {
 			steps = planner.BuildCatalogPlan(cfg, req.Database, schemas, changedRefs)
@@ -351,6 +352,7 @@ func (p *plugin) Handle(
 			WorkspaceID string        `json:"workspaceId"`
 			Database    string        `json:"database"`
 			Parsed      ddl.ParsedDDL `json:"parsed"`
+			Origin      string        `json:"origin"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
 			return nil, dbxpluginsdk.NewError(-32602, "workspaceId and parsed are required")
@@ -369,7 +371,11 @@ func (p *plugin) Handle(
 			Type:     req.Parsed.Type,
 			Name:     req.Parsed.Name,
 		}
-		removed, err := p.engine.RemoveDroppedObject(ws, cfg, ref)
+		origin := req.Origin
+		if strings.TrimSpace(origin) == "" {
+			origin = dbsync.OriginRealtime
+		}
+		removed, err := p.engine.RemoveDroppedObjectWithOrigin(ws, cfg, ref, origin)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
@@ -516,6 +522,7 @@ func (p *plugin) Handle(
 		var req struct {
 			WorkspaceID   string `json:"workspaceId"`
 			Database      string `json:"database"`
+			Origin        string `json:"origin"`
 			SkipStateSave bool   `json:"skipStateSave"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
@@ -538,7 +545,7 @@ func (p *plugin) Handle(
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
-		report, err := p.engine.ApplySnapshot(ws, cfg, objs, false, complete, true, req.SkipStateSave)
+		report, err := p.engine.ApplySnapshotWithOrigin(ws, cfg, objs, false, complete, req.Origin, true, req.SkipStateSave)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
@@ -548,6 +555,7 @@ func (p *plugin) Handle(
 		var req struct {
 			WorkspaceID string `json:"workspaceId"`
 			Database    string `json:"database"`
+			Origin      string `json:"origin"`
 			Complete    bool   `json:"complete"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
@@ -557,7 +565,7 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		report, err := p.engine.FinalizeSession(ws, cfg, req.Database, req.Complete)
+		report, err := p.engine.FinalizeSessionWithOrigin(ws, cfg, req.Database, req.Complete, req.Origin)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
@@ -568,6 +576,7 @@ func (p *plugin) Handle(
 			WorkspaceID      string               `json:"workspaceId"`
 			Database         string               `json:"database"`
 			Results          []dbsync.QueryResult `json:"results"`
+			Origin           string               `json:"origin"`
 			IsFullReconcile  bool                 `json:"isFullReconcile"`
 			SkipIndexRebuild bool                 `json:"skipIndexRebuild"`
 			SkipStateSave    bool                 `json:"skipStateSave"`
@@ -583,7 +592,7 @@ func (p *plugin) Handle(
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
-		report, err := p.engine.ApplySnapshot(ws, cfg, objs, req.IsFullReconcile, complete, req.SkipIndexRebuild, req.SkipStateSave)
+		report, err := p.engine.ApplySnapshotWithOrigin(ws, cfg, objs, req.IsFullReconcile, complete, req.Origin, req.SkipIndexRebuild, req.SkipStateSave)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
@@ -683,6 +692,7 @@ func (p *plugin) Handle(
 				if err != nil {
 					return nil, dbxpluginsdk.NewError(-32000, err.Error())
 				}
+				p.annotateGitStatus(context.Background(), ws, st)
 				blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, st.Branch)
 				guard = map[string]any{
 					"blocked":  blocked,
@@ -691,10 +701,7 @@ func (p *plugin) Handle(
 					"env":      ws.Environment,
 					"branch":   st.Branch,
 				}
-				changes := st.Staged
-				if len(changes) == 0 {
-					changes = st.Unstaged
-				}
+				changes := pickCommitSuggestionTargets(st)
 				return map[string]any{
 					"status":          st,
 					"branchGuard":     guard,
@@ -781,7 +788,86 @@ func (p *plugin) Handle(
 		if err := p.git.Discard(context.Background(), ws.RepoPath, req.Paths, req.Untracked); err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
+		discardSet := make(map[string]bool, len(req.Paths))
+		untrackedSet := make(map[string]bool, len(req.Paths))
+		for _, rel := range req.Paths {
+			norm := filepath.ToSlash(rel)
+			discardSet[norm] = true
+			if req.Untracked {
+				untrackedSet[norm] = true
+			}
+		}
+		_ = p.engine.InvalidateDiscardedExternal(ws.ID, discardSet, untrackedSet)
 		return map[string]any{"ok": true}, nil
+
+	case "dbsync/git/discardExternal":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+			PullAfter   bool   `json:"pullAfter"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		ws, cfg, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		ctx := context.Background()
+		st, err := p.git.Status(ctx, ws.RepoPath)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		p.annotateGitStatus(ctx, ws, st)
+		var trackedPaths []string
+		var untrackedPaths []string
+		discardSet := map[string]bool{}
+		untrackedSet := map[string]bool{}
+		for _, ch := range st.Unstaged {
+			if ch.Origin != "external" {
+				continue
+			}
+			discardSet[ch.Path] = true
+			if ch.Untracked {
+				untrackedPaths = append(untrackedPaths, ch.Path)
+				untrackedSet[ch.Path] = true
+			} else {
+				trackedPaths = append(trackedPaths, ch.Path)
+			}
+		}
+		if len(untrackedPaths) > 0 {
+			if err := p.git.Discard(ctx, ws.RepoPath, untrackedPaths, true); err != nil {
+				return nil, dbxpluginsdk.NewError(-32000, err.Error())
+			}
+			// Clean any empty directories created by untracked external files.
+			rootDir := cfg.RootDir(ws.RepoPath)
+			for _, rel := range untrackedPaths {
+				dir := filepath.Dir(filepath.Join(ws.RepoPath, filepath.FromSlash(rel)))
+				cleanEmptyParentDirs(dir, rootDir)
+			}
+		}
+		if len(trackedPaths) > 0 {
+			if err := p.git.Discard(ctx, ws.RepoPath, trackedPaths, false); err != nil {
+				return nil, dbxpluginsdk.NewError(-32000, err.Error())
+			}
+		}
+		if err := p.engine.InvalidateDiscardedExternal(ws.ID, discardSet, untrackedSet); err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		res := map[string]any{
+			"ok":             true,
+			"discardedCount": len(discardSet),
+		}
+		if req.PullAfter {
+			out, pullErr := p.git.Pull(ctx, ws.RepoPath)
+			if pullErr != nil {
+				res["pulled"] = false
+				res["pullError"] = pullErr.Error()
+			} else {
+				res["pulled"] = true
+				res["pullMessage"] = out
+			}
+		}
+		return res, nil
 
 	case "dbsync/git/commit":
 		var req struct {
@@ -1163,6 +1249,118 @@ func (p *plugin) Handle(
 
 	default:
 		return nil, dbxpluginsdk.MethodNotFound(method)
+	}
+}
+
+func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMapping, st *gitpkg.RepoStatus) {
+	attr, err := p.store.LoadAttribution(ws.ID)
+	if err != nil {
+		return
+	}
+	dirtyPaths := make(map[string]bool, len(st.Staged)+len(st.Unstaged))
+	for i := range st.Staged {
+		ch := &st.Staged[i]
+		dirtyPaths[ch.Path] = true
+		if ext, ok := attr.External[ch.Path]; ok {
+			if ext.Deleted && ch.Status == "D" {
+				ch.Origin = "external"
+				continue
+			}
+			if !ext.Deleted && ext.Hash != "" {
+				if idxContent, ierr := p.git.ShowFileAtIndex(ctx, ws.RepoPath, ch.Path); ierr == nil {
+					if ddl.HashDDL(idxContent) == ext.Hash {
+						ch.Origin = "external"
+					} else {
+						ch.Origin = "mine_on_external"
+					}
+					continue
+				}
+			}
+		}
+		ch.Origin = "mine"
+	}
+	for i := range st.Unstaged {
+		ch := &st.Unstaged[i]
+		dirtyPaths[ch.Path] = true
+		if c, ok := attr.Conflicts[ch.Path]; ok {
+			ch.Origin = "conflict"
+			ch.ConflictReason = c.Reason
+			continue
+		}
+		if ext, ok := attr.External[ch.Path]; ok {
+			absPath := filepath.Join(ws.RepoPath, filepath.FromSlash(ch.Path))
+			if ext.Deleted {
+				if _, serr := os.Stat(absPath); os.IsNotExist(serr) {
+					ch.Origin = "external"
+				} else {
+					ch.Origin = "mine_on_external"
+				}
+				continue
+			}
+			if ext.Hash != "" {
+				if data, rerr := os.ReadFile(absPath); rerr == nil {
+					if ddl.HashDDL(string(data)) == ext.Hash {
+						ch.Origin = "external"
+					} else {
+						ch.Origin = "mine_on_external"
+					}
+					continue
+				}
+				// External file was subsequently deleted locally by user.
+				ch.Origin = "mine_on_external"
+				continue
+			}
+		}
+		ch.Origin = "mine"
+	}
+
+	// Auto-prune attribution entries that are no longer dirty (committed, discarded, or pulled).
+	pruned := false
+	for path := range attr.External {
+		if !dirtyPaths[path] {
+			delete(attr.External, path)
+			pruned = true
+		}
+	}
+	for path := range attr.Conflicts {
+		if !dirtyPaths[path] {
+			delete(attr.Conflicts, path)
+			pruned = true
+		}
+	}
+	if pruned {
+		_ = p.store.SaveAttribution(attr)
+	}
+}
+
+func pickCommitSuggestionTargets(st *gitpkg.RepoStatus) []gitpkg.FileChange {
+	if len(st.Staged) > 0 {
+		return st.Staged
+	}
+	mine := make([]gitpkg.FileChange, 0, len(st.Unstaged))
+	for _, ch := range st.Unstaged {
+		if ch.Origin != "external" {
+			mine = append(mine, ch)
+		}
+	}
+	return mine
+}
+
+func cleanEmptyParentDirs(dir, stopAt string) {
+	stopClean := filepath.Clean(stopAt)
+	for {
+		cur := filepath.Clean(dir)
+		if cur == stopClean || len(cur) <= len(stopClean) {
+			return
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			return
+		}
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		dir = filepath.Dir(cur)
 	}
 }
 

@@ -15,16 +15,19 @@ import (
 
 // FileChange represents one changed file parsed from `git status --porcelain=v1 -z -uall`.
 type FileChange struct {
-	Path      string `json:"path"`
-	OrigPath  string `json:"origPath,omitempty"`
-	Status    string `json:"status"` // "A", "M", "D", "R", "U"
-	Staged    bool   `json:"staged"`
-	Untracked bool   `json:"untracked,omitempty"`
+	Path           string `json:"path"`
+	OrigPath       string `json:"origPath,omitempty"`
+	Status         string `json:"status"` // "A", "M", "D", "R", "U"
+	Staged         bool   `json:"staged"`
+	Untracked      bool   `json:"untracked,omitempty"`
+	Origin         string `json:"origin,omitempty"`         // "mine" | "external" | "mine_on_external" | "conflict"
+	ConflictReason string `json:"conflictReason,omitempty"` // "modified_in_both" | "added_in_both" | "dropped_in_db"
 }
 
 // RepoStatus summarizes the Git repository state.
 type RepoStatus struct {
 	IsRepo    bool         `json:"isRepo"`
+	HasHEAD   bool         `json:"hasHead"`
 	Branch    string       `json:"branch"`
 	Upstream  string       `json:"upstream,omitempty"`
 	Ahead     int          `json:"ahead"`
@@ -96,6 +99,9 @@ func (s *Service) Status(ctx context.Context, repoPath string) (*RepoStatus, err
 
 	if remOut, _, remErr := s.run(ctx, repoPath, "remote"); remErr == nil && strings.TrimSpace(remOut) != "" {
 		res.HasRemote = true
+	}
+	if _, _, headErr := s.run(ctx, repoPath, "rev-parse", "--verify", "HEAD"); headErr == nil {
+		res.HasHEAD = true
 	}
 	return res, nil
 }
@@ -222,6 +228,18 @@ func (s *Service) ShowFileAtHEAD(ctx context.Context, repoPath, relPath string) 
 	return out, nil
 }
 
+// ShowFileAtIndex returns the staged content of relPath in the Git index.
+func (s *Service) ShowFileAtIndex(ctx context.Context, repoPath, relPath string) (string, error) {
+	if relPath == "" {
+		return "", errors.New("path is required")
+	}
+	out, stderr, err := s.run(ctx, repoPath, "show", ":"+filepath.ToSlash(relPath))
+	if err != nil {
+		return "", fmt.Errorf("git show :%s failed: %s", relPath, strings.TrimSpace(stderr))
+	}
+	return out, nil
+}
+
 func formatNewFileDiff(relPath, content string) string {
 	norm := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
@@ -242,46 +260,60 @@ func formatNewFileDiff(relPath, content string) string {
 	return b.String()
 }
 
-// Stage adds specified paths (or all when paths is empty).
+const gitPathBatchSize = 100
+
+// Stage adds specified paths (or all when paths is empty), batching large path slices for Windows.
 func (s *Service) Stage(ctx context.Context, repoPath string, paths []string) error {
-	args := []string{"add"}
-	if len(paths) == 0 {
-		args = append(args, "-A")
-	} else {
-		args = append(args, "--")
-		args = append(args, paths...)
-	}
 	stageCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	if _, stderr, err := s.run(stageCtx, repoPath, args...); err != nil {
-		return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
+	if len(paths) == 0 {
+		if _, stderr, err := s.run(stageCtx, repoPath, "add", "-A"); err != nil {
+			return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	for i := 0; i < len(paths); i += gitPathBatchSize {
+		end := i + gitPathBatchSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+		args := append([]string{"add", "--"}, paths[i:end]...)
+		if _, stderr, err := s.run(stageCtx, repoPath, args...); err != nil {
+			return fmt.Errorf("git add failed: %s", strings.TrimSpace(stderr))
+		}
 	}
 	return nil
 }
 
 // Unstage removes paths from the index (or all staged files when paths is empty).
 func (s *Service) Unstage(ctx context.Context, repoPath string, paths []string) error {
-	// Works both with and without an initial commit.
-	args := []string{"reset", "-q", "HEAD", "--"}
-	if len(paths) > 0 {
-		args = append(args, paths...)
-	}
-	if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
-		// Fallback for repos with no commits yet.
-		rmArgs := []string{"rm", "--cached", "-r", "-q", "--"}
-		if len(paths) == 0 {
-			rmArgs = append(rmArgs, ".")
-		} else {
-			rmArgs = append(rmArgs, paths...)
+	if len(paths) == 0 {
+		// Works both with and without an initial commit.
+		if _, stderr, err := s.run(ctx, repoPath, "reset", "-q", "HEAD", "--"); err != nil {
+			if _, stderr2, err2 := s.run(ctx, repoPath, "rm", "--cached", "-r", "-q", "--", "."); err2 != nil {
+				return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+			}
 		}
-		if _, stderr2, err2 := s.run(ctx, repoPath, rmArgs...); err2 != nil {
-			return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+		return nil
+	}
+	for i := 0; i < len(paths); i += gitPathBatchSize {
+		end := i + gitPathBatchSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+		chunk := paths[i:end]
+		args := append([]string{"reset", "-q", "HEAD", "--"}, chunk...)
+		if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
+			rmArgs := append([]string{"rm", "--cached", "-r", "-q", "--"}, chunk...)
+			if _, stderr2, err2 := s.run(ctx, repoPath, rmArgs...); err2 != nil {
+				return fmt.Errorf("git unstage failed: %s (%s)", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+			}
 		}
 	}
 	return nil
 }
 
-// Discard restores tracked files or removes untracked files.
+// Discard restores tracked files or removes untracked files, batching large path slices for Windows.
 func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, untracked bool) error {
 	if len(paths) == 0 {
 		return errors.New("paths required for discard")
@@ -298,9 +330,15 @@ func (s *Service) Discard(ctx context.Context, repoPath string, paths []string, 
 		}
 		return nil
 	}
-	args := append([]string{"checkout", "--"}, paths...)
-	if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
-		return fmt.Errorf("git discard failed: %s", strings.TrimSpace(stderr))
+	for i := 0; i < len(paths); i += gitPathBatchSize {
+		end := i + gitPathBatchSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+		args := append([]string{"checkout", "--"}, paths[i:end]...)
+		if _, stderr, err := s.run(ctx, repoPath, args...); err != nil {
+			return fmt.Errorf("git discard failed: %s", strings.TrimSpace(stderr))
+		}
 	}
 	return nil
 }

@@ -79,7 +79,7 @@ DBX Desktop (Host)
 | `dbsync/tables/begin` / `push` / `flush` | Stream chunk `<=180 KB` untuk kolom/constraint/comment PG & Oracle lalu rakit & tulis paralel |
 | `dbsync/apply/snapshot` | Parse, normalisasi, hash SHA-256, stamp fingerprint dari `fpBuf`, tulis paralel file berubah saja |
 | `dbsync/fuzzy/search` / `content` | Fuzzy search in-memory multi-token + parallel scan isi `.sql` |
-| `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + `Branch-Env Guard` + timeout repo besar (`120s`–`180s`) |
+| `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `discardExternal` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + Changeset Attribution (`My Changeset` vs `External DB Updates` + `EXT+` + `Conflict`) + `Branch-Env Guard` + timeout repo besar (`120s`–`180s`) |
 | `dbsync/deploy/drift` | Deteksi drift arah balik (lokal Git vs state DB) paralel 8-worker: `modified`, `added`, `deleted` |
 | `dbsync/deploy/preview` | Generate script migrasi SQL terurut dependensi (`CREATE OR REPLACE`, diff kolom `ALTER TABLE` vs `git HEAD`, terminator `/` Oracle, `BEGIN/COMMIT` PG, safe commented `DROP` default, Branch-Env Guard) |
 | `dbsync/deploy/export` | Simpan script migrasi ke `<repo>/migrations/<YYYYMMDD_HHMMSS>_<slug>.sql` secara atomik |
@@ -132,8 +132,8 @@ DBX Desktop (Host)
 
 1. **Byte-size-aware chunking (`MAX_CHUNK_BYTES = 180_000`)** — menjaga semua request bridge UI ↔ sidecar tetap jauh di bawah limit DBX (`Plugin bridge request is too large` & `8 MiB stdio-jsonl`).
 2. **Streaming Table Buffer** — `pg_columns`, `pg_constraints`, `pg_table_comments` di-buffer per chunk di Go sidecar sebelum dirakit menjadi `CREATE TABLE` DDL.
-3. **Auto-pagination (`LIMIT 5000 OFFSET`, maks `40` page = `200.000` row)** — aktif otomatis saat `truncated === true` atau `rows.length >= 5000`.
-4. **Query optimasi PG** — `pg_types` memakai `LEFT JOIN` aggregate (bukan correlated subquery); `pg_indexes` memakai `LEFT JOIN pg_constraint`; eksekusi per-schema dengan timeout `60s`.
+3. **Auto-pagination cursor offset aktual (`offset += rows.length`, `MAX_PAGES = 200`)** — aktif otomatis saat `truncated === true` atau `rows.length >= pageSize`; tidak pernah meloncati baris ketika DBX memotong response berdasarkan ukuran byte (mis. `pg_routines` di-cap di `977` baris).
+4. **Query optimasi PG** — `pg_types` memakai `LEFT JOIN` aggregate (bukan correlated subquery); `pg_indexes` memakai `LEFT JOIN pg_constraint`; **`pg_routines` memakai `MaxRows: 500` + `LIMIT` di page 1 + `pg_get_functiondef(s.oid)` tertunda di outer SELECT + tiebreaker `p.oid`**; **chunked selective `changedRefs` (batch `200`, threshold full catalog `> 2000`)** agar delta ratusan tabel (mis. `865` di `oti`) tidak memicu full dump `200k+` kolom.
 5. **Oracle incremental** — `ALL_OBJECTS.LAST_DDL_TIME` fingerprinting sebelum fetch + bulk `ALL_SOURCE` (hindari N+1 `DBMS_METADATA.GET_DDL()`).
 6. **Parallel file writer (8 goroutines)** + cache `os.MkdirAll` + skip tulis jika hash SHA-256 cocok.
 7. **In-memory state cache (`state.Store.cache`)** — state `14.5 MB` (29.637 objek) tidak di-parse ulang dari disk di setiap chunk.
@@ -143,7 +143,7 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.16`)
+### Selesai (`v0.1.0` → `v0.1.19`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -159,7 +159,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.16`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.19`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -173,6 +173,9 @@ DBX Desktop (Host)
   - `v0.1.14`: Normalisasi `obs.Database` Oracle ke `ws.DefaultDatabase` (cegah duplikat key `mcgpri` vs `mcgdata`).
   - `v0.1.15`: **Virtual scrolling** penuh di `CHANGES`/`STAGED` (`App.svelte`) & `FuzzyFinder.svelte`, spinner + `gitBusyLabel` progress bar untuk operasi Git repo besar, pembersihan duplikat lokal & stale `mcgpri.*`, update dokumentasi & `git init` source plugin.
   - `v0.1.16`: **Fase 4 Deploy Drift & Preview** (`internal/deploy`, `DeployModal.svelte`), **cross-platform OS keyring** (macOS/Linux/Windows), **CI matrix & `dbx-store` metadata**.
+  - `v0.1.17`: **Changeset Attribution (`My Changeset` vs `External DB Updates`)**: penyimpanan atribusi lokal terpisah di `DBX_PLUGIN_DATA_DIR/attribution/<ws>.json` (tidak pernah di-commit & tidak membebani state JSON besar), proteksi konflik saat `Sync Now` (tidak menimpa file `My Changeset`, badge `CONFLICT` + alasan `modified_in_both`/`added_in_both`/`dropped_in_db`), deteksi `EXT+` (`mine_on_external`) termasuk pemisahan index vs working tree saat sudah ter-stage, `Stage All` eksklusif `My Changeset`, peringatan commit jika file External ter-stage (kecuali initial bootstrap tanpa `HEAD`), `Discard External` & `Discard External & Pull` dengan invalidasi fingerprint state lokal, serta batching path Git per `100` file untuk Windows.
+  - `v0.1.18`: **Fix Sync Now 585s (`pg_routines` & `oti · pg_columns` pagination bug)**: ganti `offset = (page - 1) * PAGE_SIZE` menjadi cursor aktual `offset += rows.length` (mencegah ribuan baris terlewati saat DBX memotong hasil berdasarkan byte size), naikkan `MAX_PAGES` `40 -> 200` (`1.000.000` baris kolom / `100.000` routine), batasi `pg_routines` ke `MaxRows: 500` dengan `LIMIT` page 1 + subquery deferred `pg_get_functiondef(s.oid)` + tiebreaker `p.oid`, serta chunk selective `changedRefs` per `200` objek (threshold full-catalog `200 -> 2000`) + flush tabel per triplet (`columns -> constraints -> comments`).
+  - `v0.1.19`: **Fix tabrakan nama file overloaded PG (`EXT+` palsu di `MY CHANGESET`)**: tambahkan suffix hash SHA-256 8-char saat signature `> 64` karakter (`strings.TrimRight(s[:55], "_") + "_" + hash8`) di `ddl/mapper.go`, deteksi overload lintas chunk (`st.Objects` + `fpBuf`) di `sync/engine.go`, dan hanya tandai `Deleted: true` di `attr.External` saat file lama yang di-rename benar-benar berhasil dihapus dari disk.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
@@ -201,6 +204,6 @@ DBX Desktop (Host)
    - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
 
 ### Roadmap Berikutnya (Opsional)
-1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.16` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.19` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
 2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
 3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

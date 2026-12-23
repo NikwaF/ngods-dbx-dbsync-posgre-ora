@@ -498,3 +498,258 @@ func TestOracle11gCompatibilityQueries(t *testing.T) {
 		t.Fatalf("expected reconstructed Oracle table and matview: %+v", objs)
 	}
 }
+
+func TestAttributionExternalConflictAndDiscard(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	store, err := state.NewStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(store, nil)
+	ws := config.WorkspaceMapping{
+		ID:       "ws-attr",
+		Name:     "Attr Test",
+		Dialect:  config.DialectPostgres,
+		RepoPath: repoDir,
+	}
+	cfg := config.DefaultTeamConfig(config.DialectPostgres)
+
+	viewRef := ddl.ObjectRef{Database: "app", Schema: "public", Type: ddl.TypeView, Name: "v_sales"}
+	viewPath := "public/views/v_sales.sql"
+	viewAbs := filepath.Join(repoDir, filepath.FromSlash(viewPath))
+
+	// 1. Initial baseline via OriginRealtime -> NOT marked external.
+	rep, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         viewRef,
+		DDL:         "CREATE VIEW public.v_sales AS SELECT 1 AS a;\n",
+		Fingerprint: "fp-v1",
+	}}, false, true, OriginRealtime, false, false)
+	if err != nil || len(rep.Added) != 1 {
+		t.Fatalf("expected initial realtime add, got rep=%+v err=%v", rep, err)
+	}
+	attr, _ := store.LoadAttribution(ws.ID)
+	if len(attr.External) != 0 || len(attr.Conflicts) != 0 {
+		t.Fatalf("expected empty attribution after realtime write, got %+v", attr)
+	}
+
+	// 2. User edits local file (My Changeset) and DB also changes -> Sync Now (external) MUST NOT overwrite!
+	localEdit := "CREATE VIEW public.v_sales AS SELECT 2 AS my_local_col;\n"
+	if err := os.WriteFile(viewAbs, []byte(localEdit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repConflict, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         viewRef,
+		DDL:         "CREATE VIEW public.v_sales AS SELECT 9 AS other_dev_col;\n",
+		Fingerprint: "fp-v2",
+	}}, false, true, OriginExternal, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repConflict.Conflicts) != 1 || repConflict.Conflicts[0] != viewPath {
+		t.Fatalf("expected conflict on %s, got %+v", viewPath, repConflict)
+	}
+	gotDisk, _ := os.ReadFile(viewAbs)
+	if string(gotDisk) != localEdit {
+		t.Fatalf("Sync Now overwrote local My Changeset edit! got:\n%s", string(gotDisk))
+	}
+	st, _ := store.LoadState(ws.ID)
+	if st.Objects[viewRef.Key()].Fingerprint != "fp-v1" {
+		t.Fatalf("expected state fingerprint to stay at fp-v1 on conflict, got %q", st.Objects[viewRef.Key()].Fingerprint)
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	if attr.Conflicts[viewPath].Reason != "modified_in_both" {
+		t.Fatalf("expected modified_in_both conflict, got %+v", attr.Conflicts)
+	}
+
+	// 3. Drop in DB while local file is modified -> FinalizeSessionWithOrigin keeps local file and marks dropped_in_db.
+	engine.BeginSession(ws.ID, "app")
+	finConflict, err := engine.FinalizeSessionWithOrigin(ws, cfg, "app", true, OriginExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(finConflict.Conflicts) != 1 || len(finConflict.Deleted) != 0 {
+		t.Fatalf("expected dropped_in_db conflict and 0 deleted, got %+v", finConflict)
+	}
+	if _, err := os.Stat(viewAbs); err != nil {
+		t.Fatalf("local conflicted file should not be deleted: %v", err)
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	if attr.Conflicts[viewPath].Reason != "dropped_in_db" {
+		t.Fatalf("expected dropped_in_db reason, got %+v", attr.Conflicts[viewPath])
+	}
+
+	// 4. Realtime DDL update clears conflict.
+	if _, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         viewRef,
+		DDL:         "CREATE VIEW public.v_sales AS SELECT 3 AS resolved;\n",
+		Fingerprint: "fp-v3",
+	}}, false, true, OriginRealtime, false, false); err != nil {
+		t.Fatal(err)
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	if _, still := attr.Conflicts[viewPath]; still {
+		t.Fatalf("expected conflict cleared after realtime DDL write")
+	}
+
+	// 5. External Sync Now updates clean tracked file -> recorded in External with hash.
+	extDDL := "CREATE VIEW public.v_sales AS SELECT 4 AS teammate;\n"
+	if _, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         viewRef,
+		DDL:         extDDL,
+		Fingerprint: "fp-v4",
+	}}, false, true, OriginExternal, false, false); err != nil {
+		t.Fatal(err)
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	ext, ok := attr.External[viewPath]
+	if !ok || ext.Deleted || ext.Hash != ddl.HashDDL(extDDL) {
+		t.Fatalf("expected external entry with hash, got %+v", ext)
+	}
+
+	// 6. Editing on top via Realtime keeps ExternalEntry so git/status surfaces mine_on_external.
+	if _, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         viewRef,
+		DDL:         "CREATE VIEW public.v_sales AS SELECT 5 AS mine_on_ext;\n",
+		Fingerprint: "fp-v5",
+	}}, false, true, OriginRealtime, false, false); err != nil {
+		t.Fatal(err)
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	if attr.External[viewPath].Hash != ddl.HashDDL(extDDL) {
+		t.Fatalf("expected base external hash preserved for mine_on_external detection, got %+v", attr.External[viewPath])
+	}
+
+	// 7. InvalidateDiscardedExternal clears fingerprint (for tracked) and removes key (for untracked).
+	newRef := ddl.ObjectRef{Database: "app", Schema: "public", Type: ddl.TypeView, Name: "v_new"}
+	newPath := "public/views/v_new.sql"
+	if _, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref:         newRef,
+		DDL:         "CREATE VIEW public.v_new AS SELECT 1;\n",
+		Fingerprint: "fp-new",
+	}}, false, true, OriginExternal, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.InvalidateDiscardedExternal(ws.ID, map[string]bool{viewPath: true, newPath: true}, map[string]bool{newPath: true}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = store.LoadState(ws.ID)
+	if st.Objects[viewRef.Key()].Fingerprint != "" {
+		t.Fatalf("expected tracked discarded external fingerprint cleared, got %q", st.Objects[viewRef.Key()].Fingerprint)
+	}
+	if _, exists := st.Objects[newRef.Key()]; exists {
+		t.Fatalf("expected untracked discarded external object removed from state")
+	}
+	attr, _ = store.LoadAttribution(ws.ID)
+	if len(attr.External) != 0 {
+		t.Fatalf("expected external entries removed after invalidate, got %+v", attr.External)
+	}
+}
+
+func TestPostgresSelectiveBatchingAndRoutinesPageSize(t *testing.T) {
+	p := &PostgresPlanner{}
+	cfg := config.DefaultTeamConfig(config.DialectPostgres)
+
+	// 450 changed tables -> 3 selective batches (200 + 200 + 50) instead of full catalog fallback.
+	refs := make([]ddl.ObjectRef, 0, 450)
+	for i := 0; i < 450; i++ {
+		refs = append(refs, ddl.ObjectRef{
+			Database: "oti",
+			Schema:   "oti",
+			Type:     ddl.TypeTable,
+			Name:     "tbl_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(i/26)%10)) + "_" + string(rune('a'+(i/260)%26)),
+		})
+	}
+	steps := p.BuildCatalogPlan(cfg, "oti", []string{"oti"}, refs)
+	colSteps := 0
+	for _, s := range steps {
+		if s.ID == "pg_columns" {
+			colSteps++
+			if !strings.Contains(s.SQL, "IN ((") {
+				t.Fatalf("expected selective tuple IN-list, got:\n%s", s.SQL)
+			}
+		}
+	}
+	if colSteps != 3 {
+		t.Fatalf("expected 3 selective pg_columns batches for 450 tables, got %d (total steps=%d)", colSteps, len(steps))
+	}
+
+	// Verify pg_routines uses MaxRows=500, deferred pg_get_functiondef, and p.oid tiebreaker.
+	fullSteps := p.BuildCatalogPlan(cfg, "mcgdata", []string{"mcgdata"}, nil)
+	foundRoutines := false
+	for _, s := range fullSteps {
+		if s.ID == "pg_routines" {
+			foundRoutines = true
+			if s.MaxRows != 500 {
+				t.Fatalf("expected pg_routines MaxRows=500, got %d", s.MaxRows)
+			}
+			if !strings.Contains(s.SQL, "pg_get_functiondef(s.oid)") || !strings.Contains(s.SQL, "s.oid") {
+				t.Fatalf("expected deferred pg_get_functiondef(s.oid) and oid tiebreaker:\n%s", s.SQL)
+			}
+		}
+	}
+	if !foundRoutines {
+		t.Fatalf("expected pg_routines step in full catalog plan")
+	}
+}
+
+func TestOverloadDetectionAcrossChunksAndLongSignatures(t *testing.T) {
+	dataDir := t.TempDir()
+	repoDir := t.TempDir()
+	store, err := state.NewStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(store, nil)
+	ws := config.WorkspaceMapping{
+		ID:       "ws-ov",
+		Name:     "Overload Test",
+		Dialect:  config.DialectPostgres,
+		RepoPath: repoDir,
+	}
+	cfg := config.DefaultTeamConfig(config.DialectPostgres)
+
+	refA := ddl.ObjectRef{
+		Database:  "mcgdata",
+		Schema:    "mcgdata",
+		Type:      ddl.TypeProcedure,
+		Name:      "insert_acost_dc",
+		Signature: "IN p_id integer, IN p_val text",
+	}
+	refB := ddl.ObjectRef{
+		Database:  "mcgdata",
+		Schema:    "mcgdata",
+		Type:      ddl.TypeProcedure,
+		Name:      "insert_acost_dc",
+		Signature: "IN p_id integer, IN p_val numeric",
+	}
+
+	// Simulate fpBuf having both overloads before chunk 1 arrives.
+	engine.ResetFingerprintBuffer(ws.ID, "mcgdata")
+	engine.PushFingerprints(ws.ID, "mcgdata", []ddl.ObjectFingerprint{
+		{Ref: refA, Fingerprint: "fp-a"},
+		{Ref: refB, Fingerprint: "fp-b"},
+	})
+
+	// Apply overload A alone (chunk 1) and overload B alone (chunk 2).
+	repA, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref: refA, DDL: "CREATE PROCEDURE mcgdata.insert_acost_dc(p_id int, p_val text) AS $$ BEGIN END; $$ LANGUAGE plpgsql;\n",
+	}}, false, true, OriginExternal, false, false)
+	if err != nil || len(repA.Added) != 1 {
+		t.Fatalf("chunk 1 failed: rep=%+v err=%v", repA, err)
+	}
+	repB, err := engine.ApplySnapshotWithOrigin(ws, cfg, []ddl.SchemaObject{{
+		Ref: refB, DDL: "CREATE PROCEDURE mcgdata.insert_acost_dc(p_id int, p_val numeric) AS $$ BEGIN END; $$ LANGUAGE plpgsql;\n",
+	}}, false, true, OriginExternal, false, false)
+	if err != nil || len(repB.Added) != 1 {
+		t.Fatalf("chunk 2 failed: rep=%+v err=%v", repB, err)
+	}
+
+	if repA.Added[0] == repB.Added[0] {
+		t.Fatalf("overloads split across chunks collided on %s", repA.Added[0])
+	}
+	if !strings.Contains(repA.Added[0], "__") || !strings.Contains(repB.Added[0], "__") {
+		t.Fatalf("expected both overloads to get __<sig> suffixes: %s, %s", repA.Added[0], repB.Added[0])
+	}
+}

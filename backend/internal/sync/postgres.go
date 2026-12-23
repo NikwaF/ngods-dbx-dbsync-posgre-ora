@@ -222,7 +222,13 @@ ORDER BY n.nspname, t.typname`, inSchemas, inSchemas, inSchemas),
 	return steps
 }
 
-const maxSelectivePGTargets = 200
+const (
+	// Selective catalog fetches chunk IN-lists into batches of 200 to keep SQL short & fast,
+	// while avoiding full-catalog fallbacks for partial deltas up to 2000 objects.
+	selectivePGBatchSize  = 200
+	maxSelectivePGTargets = 2000
+	pgRoutinesPageSize    = 500
+)
 
 func (p *PostgresPlanner) BuildCatalogPlan(cfg config.TeamConfig, database string, schemas []string, changedRefs []ddl.ObjectRef) []QueryStep {
 	if len(changedRefs) > 0 && len(changedRefs) <= maxSelectivePGTargets {
@@ -250,6 +256,20 @@ func (p *PostgresPlanner) buildSelectiveCatalogPlan(cfg config.TeamConfig, datab
 		seen[k] = true
 		byType[ref.Type] = append(byType[ref.Type], pair{ref.Schema, ref.Name})
 	}
+	chunkPairs := func(pairs []pair) [][]pair {
+		if len(pairs) == 0 {
+			return nil
+		}
+		var out [][]pair
+		for i := 0; i < len(pairs); i += selectivePGBatchSize {
+			end := i + selectivePGBatchSize
+			if end > len(pairs) {
+				end = len(pairs)
+			}
+			out = append(out, pairs[i:end])
+		}
+		return out
+	}
 	tupleExpr := func(colSchema, colName string, pairs []pair) string {
 		if len(pairs) == 0 {
 			return ""
@@ -262,14 +282,15 @@ func (p *PostgresPlanner) buildSelectiveCatalogPlan(cfg config.TeamConfig, datab
 	}
 
 	var steps []QueryStep
-	if pairs := byType[ddl.TypeTable]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeTable)) {
-		where := tupleExpr("n.nspname", "c.relname", pairs)
-		steps = append(steps,
-			QueryStep{
-				ID:       "pg_columns",
-				Purpose:  "columns",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnotnull, COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') AS default_expr, a.attnum, COALESCE(d.description, '') AS col_comment
+	if cfg.AllowsObjectType(string(ddl.TypeTable)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeTable]) {
+			where := tupleExpr("n.nspname", "c.relname", batch)
+			steps = append(steps,
+				QueryStep{
+					ID:       "pg_columns",
+					Purpose:  "columns",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnotnull, COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') AS default_expr, a.attnum, COALESCE(d.description, '') AS col_comment
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -277,134 +298,152 @@ LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
 LEFT JOIN pg_description d ON d.objoid = a.attrelid AND d.objsubid = a.attnum
 WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND %s
 ORDER BY n.nspname, c.relname, a.attnum`, where),
-				MaxRows: 5000,
-			},
-			QueryStep{
-				ID:       "pg_constraints",
-				Purpose:  "constraints",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, con.conname, con.contype, pg_get_constraintdef(con.oid, true) AS condef
+					MaxRows: 5000,
+				},
+				QueryStep{
+					ID:       "pg_constraints",
+					Purpose:  "constraints",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, con.conname, con.contype, pg_get_constraintdef(con.oid, true) AS condef
 FROM pg_constraint con
 JOIN pg_class c ON c.oid = con.conrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p') AND %s
 ORDER BY n.nspname, c.relname, CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'c' THEN 3 WHEN 'f' THEN 4 ELSE 5 END, con.conname`, where),
-				MaxRows: 5000,
-			},
-			QueryStep{
-				ID:       "pg_table_comments",
-				Purpose:  "comments",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, COALESCE(d.description, '') AS tbl_comment
+					MaxRows: 5000,
+				},
+				QueryStep{
+					ID:       "pg_table_comments",
+					Purpose:  "comments",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, COALESCE(d.description, '') AS tbl_comment
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_description d ON d.objoid = c.oid AND d.objsubid = 0
 WHERE c.relkind IN ('r', 'p') AND %s
 ORDER BY n.nspname, c.relname`, where),
-				MaxRows: 5000,
-			},
-		)
+					MaxRows: 5000,
+				},
+			)
+		}
 	}
-	if pairs := byType[ddl.TypeView]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeView)) {
-		steps = append(steps, QueryStep{
-			ID:       "pg_views",
-			Purpose:  "views",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, pg_get_viewdef(c.oid, true) AS def
+	if cfg.AllowsObjectType(string(ddl.TypeView)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeView]) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_views",
+				Purpose:  "views",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, pg_get_viewdef(c.oid, true) AS def
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind = 'v' AND %s
-ORDER BY n.nspname, c.relname`, tupleExpr("n.nspname", "c.relname", pairs)),
-			MaxRows: 5000,
-		})
+ORDER BY n.nspname, c.relname`, tupleExpr("n.nspname", "c.relname", batch)),
+				MaxRows: 5000,
+			})
+		}
 	}
-	if pairs := byType[ddl.TypeMaterializedView]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeMaterializedView)) {
-		steps = append(steps, QueryStep{
-			ID:       "pg_matviews",
-			Purpose:  "matviews",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, pg_get_viewdef(c.oid, true) AS def
+	if cfg.AllowsObjectType(string(ddl.TypeMaterializedView)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeMaterializedView]) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_matviews",
+				Purpose:  "matviews",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT n.nspname, c.relname, pg_get_viewdef(c.oid, true) AS def
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind = 'm' AND %s
-ORDER BY n.nspname, c.relname`, tupleExpr("n.nspname", "c.relname", pairs)),
-			MaxRows: 5000,
-		})
+ORDER BY n.nspname, c.relname`, tupleExpr("n.nspname", "c.relname", batch)),
+				MaxRows: 5000,
+			})
+		}
 	}
-	if pairs := byType[ddl.TypeIndex]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeIndex)) {
+	if cfg.AllowsObjectType(string(ddl.TypeIndex)) {
 		implicitFilter := "AND con.oid IS NULL"
 		if cfg.Objects.IncludeImplicit {
 			implicitFilter = ""
 		}
-		steps = append(steps, QueryStep{
-			ID:       "pg_indexes",
-			Purpose:  "indexes",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, i.relname, pg_get_indexdef(i.oid) AS def
+		for _, batch := range chunkPairs(byType[ddl.TypeIndex]) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_indexes",
+				Purpose:  "indexes",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT n.nspname, i.relname, pg_get_indexdef(i.oid) AS def
 FROM pg_index ix
 JOIN pg_class i ON i.oid = ix.indexrelid
 JOIN pg_class t ON t.oid = ix.indrelid
 JOIN pg_namespace n ON n.oid = t.relnamespace
 LEFT JOIN pg_constraint con ON con.conindid = i.oid
 WHERE %s %s
-ORDER BY n.nspname, i.relname`, tupleExpr("n.nspname", "i.relname", pairs), implicitFilter),
-			MaxRows: 5000,
-		})
+ORDER BY n.nspname, i.relname`, tupleExpr("n.nspname", "i.relname", batch), implicitFilter),
+				MaxRows: 5000,
+			})
+		}
 	}
-	if pairs := byType[ddl.TypeTrigger]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeTrigger)) {
-		steps = append(steps, QueryStep{
-			ID:       "pg_triggers",
-			Purpose:  "triggers",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def
+	if cfg.AllowsObjectType(string(ddl.TypeTrigger)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeTrigger]) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_triggers",
+				Purpose:  "triggers",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def
 FROM pg_trigger tg
 JOIN pg_class c ON c.oid = tg.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE NOT tg.tgisinternal AND %s
-ORDER BY n.nspname, tg.tgname`, tupleExpr("n.nspname", "tg.tgname", pairs)),
-			MaxRows: 5000,
-		})
+ORDER BY n.nspname, tg.tgname`, tupleExpr("n.nspname", "tg.tgname", batch)),
+				MaxRows: 5000,
+			})
+		}
 	}
 	var routinePairs []pair
 	routinePairs = append(routinePairs, byType[ddl.TypeFunction]...)
 	routinePairs = append(routinePairs, byType[ddl.TypeProcedure]...)
-	if len(routinePairs) > 0 && (cfg.AllowsObjectType(string(ddl.TypeProcedure)) || cfg.AllowsObjectType(string(ddl.TypeFunction))) {
-		steps = append(steps, QueryStep{
-			ID:       "pg_routines",
-			Purpose:  "routines",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, p.proname, p.prokind::text, pg_get_function_identity_arguments(p.oid) AS args, pg_get_functiondef(p.oid) AS def
-FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE p.prokind IN ('f', 'p') AND %s
-ORDER BY n.nspname, p.proname, args`, tupleExpr("n.nspname", "p.proname", routinePairs)),
-			MaxRows: 5000,
-		})
+	if cfg.AllowsObjectType(string(ddl.TypeProcedure)) || cfg.AllowsObjectType(string(ddl.TypeFunction)) {
+		for _, batch := range chunkPairs(routinePairs) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_routines",
+				Purpose:  "routines",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT s.nspname, s.proname, s.prokind, s.args, pg_get_functiondef(s.oid) AS def
+FROM (
+  SELECT p.oid, n.nspname, p.proname, p.prokind::text AS prokind, pg_get_function_identity_arguments(p.oid) AS args
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE p.prokind IN ('f', 'p') AND %s
+  ORDER BY n.nspname, p.proname, args, p.oid
+) s
+ORDER BY s.nspname, s.proname, s.args, s.oid`, tupleExpr("n.nspname", "p.proname", batch)),
+				MaxRows: pgRoutinesPageSize,
+			})
+		}
 	}
-	if pairs := byType[ddl.TypeSequence]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeSequence)) {
-		steps = append(steps, QueryStep{
-			ID:       "pg_sequences",
-			Purpose:  "sequences",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, cache_size
+	if cfg.AllowsObjectType(string(ddl.TypeSequence)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeSequence]) {
+			steps = append(steps, QueryStep{
+				ID:       "pg_sequences",
+				Purpose:  "sequences",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, cache_size
 FROM pg_sequences
 WHERE %s
-ORDER BY schemaname, sequencename`, tupleExpr("schemaname", "sequencename", pairs)),
-			MaxRows: 5000,
-		})
-	}
-	if pairs := byType[ddl.TypeType]; len(pairs) > 0 && cfg.AllowsObjectType(string(ddl.TypeType)) {
-		schemaSet := map[string]bool{}
-		var schemaList []string
-		for _, pr := range pairs {
-			if !schemaSet[pr.schema] {
-				schemaSet[pr.schema] = true
-				schemaList = append(schemaList, pr.schema)
-			}
+ORDER BY schemaname, sequencename`, tupleExpr("schemaname", "sequencename", batch)),
+				MaxRows: 5000,
+			})
 		}
-		inTypeSchemas := sqlInList(schemaList)
-		steps = append(steps, QueryStep{
-			ID:       "pg_types",
-			Purpose:  "types",
-			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, t.typname, t.typtype::text,
+	}
+	if cfg.AllowsObjectType(string(ddl.TypeType)) {
+		for _, batch := range chunkPairs(byType[ddl.TypeType]) {
+			schemaSet := map[string]bool{}
+			var schemaList []string
+			for _, pr := range batch {
+				if !schemaSet[pr.schema] {
+					schemaSet[pr.schema] = true
+					schemaList = append(schemaList, pr.schema)
+				}
+			}
+			inTypeSchemas := sqlInList(schemaList)
+			steps = append(steps, QueryStep{
+				ID:       "pg_types",
+				Purpose:  "types",
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT n.nspname, t.typname, t.typtype::text,
 COALESCE(enum_def.def, comp_def.def, '') AS def
 FROM pg_type t
 JOIN pg_namespace n ON n.oid = t.typnamespace
@@ -426,9 +465,10 @@ LEFT JOIN (
   GROUP BY a.attrelid
 ) comp_def ON comp_def.attrelid = t.typrelid
 WHERE t.typtype IN ('e', 'c') AND (t.typtype = 'e' OR c.relkind = 'c') AND %s
-ORDER BY n.nspname, t.typname`, inTypeSchemas, inTypeSchemas, tupleExpr("n.nspname", "t.typname", pairs)),
-			MaxRows: 5000,
-		})
+ORDER BY n.nspname, t.typname`, inTypeSchemas, inTypeSchemas, tupleExpr("n.nspname", "t.typname", batch)),
+				MaxRows: 5000,
+			})
+		}
 	}
 	return steps
 }
@@ -548,12 +588,16 @@ ORDER BY n.nspname, tg.tgname`, inSchemas),
 			ID:       "pg_routines",
 			Purpose:  "routines",
 			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, p.proname, p.prokind::text, pg_get_function_identity_arguments(p.oid) AS args, pg_get_functiondef(p.oid) AS def
-FROM pg_proc p
-JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE p.prokind IN ('f', 'p') AND n.nspname IN (%s)
-ORDER BY n.nspname, p.proname, args`, inSchemas),
-			MaxRows: 5000,
+			SQL: fmt.Sprintf(`SELECT s.nspname, s.proname, s.prokind, s.args, pg_get_functiondef(s.oid) AS def
+FROM (
+  SELECT p.oid, n.nspname, p.proname, p.prokind::text AS prokind, pg_get_function_identity_arguments(p.oid) AS args
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE p.prokind IN ('f', 'p') AND n.nspname IN (%s)
+  ORDER BY n.nspname, p.proname, args, p.oid
+) s
+ORDER BY s.nspname, s.proname, s.args, s.oid`, inSchemas),
+			MaxRows: pgRoutinesPageSize,
 		})
 	}
 

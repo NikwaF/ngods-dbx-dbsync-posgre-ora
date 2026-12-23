@@ -31,12 +31,40 @@ type WorkspaceState struct {
 	Objects      map[string]TrackedObject `json:"objects"`
 }
 
+// ExternalEntry tracks a file written or deleted by Sync Now / background polling.
+// Stored separately in DBX_PLUGIN_DATA_DIR/attribution/ so large workspace state JSON stays lean.
+type ExternalEntry struct {
+	RelativePath string `json:"relativePath"`
+	Hash         string `json:"hash,omitempty"`    // SHA-256 LF-normalized hash written by Sync Now
+	Deleted      bool   `json:"deleted,omitempty"` // true when Sync Now deleted the file
+	ObjectKey    string `json:"objectKey,omitempty"`
+	UpdatedAtMs  int64  `json:"updatedAtMs"`
+}
+
+// ConflictEntry records a file where local My Changeset edits conflicted with DB changes during Sync Now.
+type ConflictEntry struct {
+	RelativePath string `json:"relativePath"`
+	ObjectKey    string `json:"objectKey,omitempty"`
+	LocalHash    string `json:"localHash,omitempty"`
+	DBHash       string `json:"dbHash,omitempty"`
+	Reason       string `json:"reason"` // "modified_in_both" | "added_in_both" | "dropped_in_db"
+	UpdatedAtMs  int64  `json:"updatedAtMs"`
+}
+
+// Attribution holds per-workspace local changeset attribution (never committed to Git).
+type Attribution struct {
+	WorkspaceID string                   `json:"workspaceId"`
+	External    map[string]ExternalEntry `json:"external"`
+	Conflicts   map[string]ConflictEntry `json:"conflicts"`
+}
+
 // Store persists workspace mappings and per-workspace sync states in DBX_PLUGIN_DATA_DIR.
 // States are cached in memory so large 30k-object repos (10–20 MB state JSON) stay instant.
 type Store struct {
-	mu      sync.RWMutex
-	baseDir string
-	cache   map[string]*WorkspaceState
+	mu        sync.RWMutex
+	baseDir   string
+	cache     map[string]*WorkspaceState
+	attrCache map[string]*Attribution
 }
 
 // NewStore creates a state store rooted at baseDir.
@@ -47,7 +75,14 @@ func NewStore(baseDir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(baseDir, "states"), 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
-	return &Store{baseDir: baseDir, cache: map[string]*WorkspaceState{}}, nil
+	if err := os.MkdirAll(filepath.Join(baseDir, "attribution"), 0o700); err != nil {
+		return nil, fmt.Errorf("create attribution dir: %w", err)
+	}
+	return &Store{
+		baseDir:   baseDir,
+		cache:     map[string]*WorkspaceState{},
+		attrCache: map[string]*Attribution{},
+	}, nil
 }
 
 func (s *Store) workspacesPath() string {
@@ -57,6 +92,11 @@ func (s *Store) workspacesPath() string {
 func (s *Store) statePath(workspaceID string) string {
 	safe := sanitizeID(workspaceID)
 	return filepath.Join(s.baseDir, "states", safe+".json")
+}
+
+func (s *Store) attributionPath(workspaceID string) string {
+	safe := sanitizeID(workspaceID)
+	return filepath.Join(s.baseDir, "attribution", safe+".json")
 }
 
 // ListWorkspaces loads all saved local workspace mappings.
@@ -125,10 +165,12 @@ func (s *Store) DeleteWorkspace(workspaceID string) error {
 	}
 	s.mu.Lock()
 	delete(s.cache, workspaceID)
+	delete(s.attrCache, workspaceID)
 	defer s.mu.Unlock()
 	if err := os.Remove(s.statePath(workspaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	_ = os.Remove(s.attributionPath(workspaceID))
 	return nil
 }
 
@@ -178,6 +220,63 @@ func (s *Store) SaveState(st *WorkspaceState) error {
 	st.LastSyncedMs = time.Now().UnixMilli()
 	s.cache[st.WorkspaceID] = st
 	return writeJSONCompactAtomic(s.statePath(st.WorkspaceID), st)
+}
+
+// LoadAttribution loads local changeset attribution metadata for a workspace (cached in memory).
+func (s *Store) LoadAttribution(workspaceID string) (*Attribution, error) {
+	s.mu.RLock()
+	if cached, ok := s.attrCache[workspaceID]; ok {
+		s.mu.RUnlock()
+		return cached, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cached, ok := s.attrCache[workspaceID]; ok {
+		return cached, nil
+	}
+	data, err := os.ReadFile(s.attributionPath(workspaceID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			attr := &Attribution{
+				WorkspaceID: workspaceID,
+				External:    map[string]ExternalEntry{},
+				Conflicts:   map[string]ConflictEntry{},
+			}
+			s.attrCache[workspaceID] = attr
+			return attr, nil
+		}
+		return nil, err
+	}
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	var attr Attribution
+	if err := json.Unmarshal(data, &attr); err != nil {
+		return nil, err
+	}
+	if attr.External == nil {
+		attr.External = map[string]ExternalEntry{}
+	}
+	if attr.Conflicts == nil {
+		attr.Conflicts = map[string]ConflictEntry{}
+	}
+	attr.WorkspaceID = workspaceID
+	s.attrCache[workspaceID] = &attr
+	return &attr, nil
+}
+
+// SaveAttribution persists per-workspace changeset attribution atomically and updates the cache.
+func (s *Store) SaveAttribution(attr *Attribution) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if attr.External == nil {
+		attr.External = map[string]ExternalEntry{}
+	}
+	if attr.Conflicts == nil {
+		attr.Conflicts = map[string]ConflictEntry{}
+	}
+	s.attrCache[attr.WorkspaceID] = attr
+	return writeJSONCompactAtomic(s.attributionPath(attr.WorkspaceID), attr)
 }
 
 func writeJSONAtomic(path string, v any) error {

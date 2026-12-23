@@ -15,12 +15,20 @@ import (
 	"github.com/ngods/dbsync-dbx/internal/state"
 )
 
+const (
+	// OriginExternal marks writes/deletes initiated by full/delta Sync Now or background polling.
+	OriginExternal = "external"
+	// OriginRealtime marks writes/deletes triggered by the user's own DDL executed inside DBX.
+	OriginRealtime = "realtime"
+)
+
 // SyncReport summarizes changes written/deleted during a sync run.
 type SyncReport struct {
 	WorkspaceID   string   `json:"workspaceId"`
 	Added         []string `json:"added"`
 	Updated       []string `json:"updated"`
 	Deleted       []string `json:"deleted"`
+	Conflicts     []string `json:"conflicts,omitempty"`
 	Unchanged     int      `json:"unchanged"`
 	SkippedDelete bool     `json:"skippedDelete,omitempty"`
 	DurationMs    int64    `json:"durationMs"`
@@ -44,17 +52,19 @@ type Engine struct {
 	fpBuf     map[string]map[string]ddl.ObjectFingerprint   // key: workspaceID + "\x00" + database -> objKey:fingerprint (preserves original case)
 	dirtyMu   sync.Mutex
 	dirty     map[string]bool // workspaces with unsaved in-memory state mutations
+	attrDirty map[string]bool // workspaces with unsaved in-memory attribution mutations
 	debouncer *Debouncer
 }
 
 func NewEngine(store *state.Store, onFlush func(workspaceID string, pending []PendingEvent)) *Engine {
 	e := &Engine{
-		store:    store,
-		indexes:  map[string]*fuzzy.Index{},
-		seenBuf:  map[string]map[string]struct{}{},
-		tableBuf: map[string]*tableBuffer{},
-		fpBuf:    map[string]map[string]ddl.ObjectFingerprint{},
-		dirty:    map[string]bool{},
+		store:     store,
+		indexes:   map[string]*fuzzy.Index{},
+		seenBuf:   map[string]map[string]struct{}{},
+		tableBuf:  map[string]*tableBuffer{},
+		fpBuf:     map[string]map[string]ddl.ObjectFingerprint{},
+		dirty:     map[string]bool{},
+		attrDirty: map[string]bool{},
 	}
 	if onFlush != nil {
 		e.debouncer = NewDebouncer(400*time.Millisecond, onFlush)
@@ -74,6 +84,27 @@ func (e *Engine) takeDirty(workspaceID string) bool {
 	delete(e.dirty, workspaceID)
 	e.dirtyMu.Unlock()
 	return d
+}
+
+func (e *Engine) markAttrDirty(workspaceID string) {
+	e.dirtyMu.Lock()
+	e.attrDirty[workspaceID] = true
+	e.dirtyMu.Unlock()
+}
+
+func (e *Engine) takeAttrDirty(workspaceID string) bool {
+	e.dirtyMu.Lock()
+	d := e.attrDirty[workspaceID]
+	delete(e.attrDirty, workspaceID)
+	e.dirtyMu.Unlock()
+	return d
+}
+
+func normalizeOrigin(origin string) string {
+	if strings.EqualFold(strings.TrimSpace(origin), OriginRealtime) {
+		return OriginRealtime
+	}
+	return OriginExternal
 }
 
 // ResetTableBuffer clears buffered table metadata chunks for a (workspaceID, database) sync session.
@@ -223,8 +254,14 @@ func (e *Engine) ComputeFingerprintDiff(workspaceID, database string, cfg config
 }
 
 // FinalizeSession executes Safe Delete Guard against all objects recorded since BeginSession
-// (only when complete == true), saves state, and rebuilds the fuzzy index once.
+// (only when complete == true), saves state & attribution, and rebuilds the fuzzy index once.
 func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConfig, database string, complete bool) (*SyncReport, error) {
+	return e.FinalizeSessionWithOrigin(ws, cfg, database, complete, OriginExternal)
+}
+
+// FinalizeSessionWithOrigin executes Safe Delete Guard with conflict protection when origin is external.
+func (e *Engine) FinalizeSessionWithOrigin(ws config.WorkspaceMapping, cfg config.TeamConfig, database string, complete bool, origin string) (*SyncReport, error) {
+	origin = normalizeOrigin(origin)
 	start := time.Now()
 	k := seenBufKey(ws.ID, database)
 	e.seenMu.Lock()
@@ -238,10 +275,21 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 		Added:       []string{},
 		Updated:     []string{},
 		Deleted:     []string{},
+		Conflicts:   []string{},
+	}
+	flushAttr := func() error {
+		if !e.takeAttrDirty(ws.ID) {
+			return nil
+		}
+		attr, err := e.store.LoadAttribution(ws.ID)
+		if err != nil {
+			return err
+		}
+		return e.store.SaveAttribution(attr)
 	}
 	if !complete || seen == nil {
 		report.SkippedDelete = true
-		// Flush any in-memory state mutations written during chunked steps even when incomplete.
+		// Flush any in-memory state/attribution mutations written during chunked steps even when incomplete.
 		if e.takeDirty(ws.ID) {
 			st, err := e.store.LoadState(ws.ID)
 			if err != nil {
@@ -250,6 +298,9 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 			if err := e.store.SaveState(st); err != nil {
 				return nil, err
 			}
+		}
+		if err := flushAttr(); err != nil {
+			return nil, err
 		}
 		_, _ = e.RebuildIndex(ws.ID)
 		report.DurationMs = time.Since(start).Milliseconds()
@@ -260,6 +311,12 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 	if err != nil {
 		return nil, err
 	}
+	attr, err := e.store.LoadAttribution(ws.ID)
+	if err != nil {
+		return nil, err
+	}
+	attrChanged := false
+	nowMs := time.Now().UnixMilli()
 	rootDir := cfg.RootDir(ws.RepoPath)
 	prevInDB := 0
 	matchedInDB := 0
@@ -286,6 +343,9 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 		if err := e.store.SaveState(st); err != nil {
 			return nil, err
 		}
+		if err := flushAttr(); err != nil {
+			return nil, err
+		}
 		_, _ = e.RebuildIndex(ws.ID)
 		report.DurationMs = time.Since(start).Milliseconds()
 		return report, nil
@@ -293,6 +353,21 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 	for _, key := range toDelete {
 		prev := st.Objects[key]
 		absPath := ddl.AbsolutePath(ws.RepoPath, prev.RelativePath)
+		if origin == OriginExternal && fileExists(absPath) {
+			if diskHash, herr := readDiskHash(absPath); herr == nil && diskHash != prev.ContentHash && !matchesExternalHash(attr, prev.RelativePath, diskHash) {
+				attr.Conflicts[prev.RelativePath] = state.ConflictEntry{
+					RelativePath: prev.RelativePath,
+					ObjectKey:    key,
+					LocalHash:    diskHash,
+					DBHash:       "",
+					Reason:       "dropped_in_db",
+					UpdatedAtMs:  nowMs,
+				}
+				attrChanged = true
+				report.Conflicts = append(report.Conflicts, prev.RelativePath)
+				continue
+			}
+		}
 		if err := os.Remove(absPath); err == nil {
 			report.Deleted = append(report.Deleted, prev.RelativePath)
 			cleanEmptyDirs(filepath.Dir(absPath), rootDir)
@@ -302,10 +377,35 @@ func (e *Engine) FinalizeSession(ws config.WorkspaceMapping, cfg config.TeamConf
 			return nil, fmt.Errorf("delete %s: %w", prev.RelativePath, err)
 		}
 		delete(st.Objects, key)
+		if origin == OriginExternal {
+			attr.External[prev.RelativePath] = state.ExternalEntry{
+				RelativePath: prev.RelativePath,
+				Deleted:      true,
+				ObjectKey:    key,
+				UpdatedAtMs:  nowMs,
+			}
+			delete(attr.Conflicts, prev.RelativePath)
+			attrChanged = true
+		} else {
+			if _, ok := attr.External[prev.RelativePath]; ok {
+				delete(attr.External, prev.RelativePath)
+				attrChanged = true
+			}
+			if _, ok := attr.Conflicts[prev.RelativePath]; ok {
+				delete(attr.Conflicts, prev.RelativePath)
+				attrChanged = true
+			}
+		}
 	}
 	e.takeDirty(ws.ID)
 	if err := e.store.SaveState(st); err != nil {
 		return nil, err
+	}
+	if attrChanged || e.takeAttrDirty(ws.ID) {
+		e.takeAttrDirty(ws.ID)
+		if err := e.store.SaveAttribution(attr); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := e.RebuildIndex(ws.ID); err != nil {
 		return nil, err
@@ -395,28 +495,90 @@ func (e *Engine) ApplySnapshot(
 ) (*SyncReport, error) {
 	skipIndexRebuild := len(opts) > 0 && opts[0]
 	skipStateSave := len(opts) > 1 && opts[1]
+	return e.ApplySnapshotWithOrigin(ws, cfg, objects, isFullReconcile, complete, OriginExternal, skipIndexRebuild, skipStateSave)
+}
+
+// ApplySnapshotWithOrigin behaves like ApplySnapshot while tracking attribution ("external" vs "realtime")
+// and preventing Sync Now from silently overwriting local My Changeset edits.
+func (e *Engine) ApplySnapshotWithOrigin(
+	ws config.WorkspaceMapping,
+	cfg config.TeamConfig,
+	objects []ddl.SchemaObject,
+	isFullReconcile bool,
+	complete bool,
+	origin string,
+	skipIndexRebuild bool,
+	skipStateSave bool,
+) (*SyncReport, error) {
+	origin = normalizeOrigin(origin)
 	stateChanged := false
+	attrChanged := false
 	start := time.Now()
 	report := &SyncReport{
 		WorkspaceID: ws.ID,
 		Added:       []string{},
 		Updated:     []string{},
 		Deleted:     []string{},
+		Conflicts:   []string{},
 	}
 
 	st, err := e.store.LoadState(ws.ID)
 	if err != nil {
 		return nil, err
 	}
+	attr, err := e.store.LoadAttribution(ws.ID)
+	if err != nil {
+		return nil, err
+	}
 
-	// Count same-name routines per (db, schema, type, name) for deterministic overload suffixes.
-	nameCounts := map[string]int{}
+	// Count DISTINCT routine keys per (db, schema, type, name) across BOTH the incoming chunk
+	// and persisted state so overloads split across 180 KB chunks never collide on one filename.
+	groupKeys := map[string]map[string]struct{}{}
+	addGroupKey := func(ref ddl.ObjectRef) {
+		if ref.Type != ddl.TypeFunction && ref.Type != ddl.TypeProcedure {
+			return
+		}
+		nk := overloadGroupKey(ref)
+		set := groupKeys[nk]
+		if set == nil {
+			set = map[string]struct{}{}
+			groupKeys[nk] = set
+		}
+		set[ref.Key()] = struct{}{}
+	}
 	for _, obj := range objects {
-		if obj.Ref.Type == ddl.TypeFunction || obj.Ref.Type == ddl.TypeProcedure {
-			nk := overloadGroupKey(obj.Ref)
-			nameCounts[nk]++
+		addGroupKey(obj.Ref)
+	}
+	for _, prev := range st.Objects {
+		if prev.Ref.Type == ddl.TypeFunction || prev.Ref.Type == ddl.TypeProcedure {
+			if _, relevant := groupKeys[overloadGroupKey(prev.Ref)]; relevant {
+				addGroupKey(prev.Ref)
+			}
 		}
 	}
+	// Also inspect pending streamed fingerprints (fpBuf) so even the very first chunk of
+	// an initial sync already knows about sibling overloads arriving in later chunks.
+	e.seenMu.Lock()
+	checkedDBs := map[string]bool{}
+	for _, obj := range objects {
+		if obj.Ref.Type != ddl.TypeFunction && obj.Ref.Type != ddl.TypeProcedure {
+			continue
+		}
+		if checkedDBs[obj.Ref.Database] {
+			continue
+		}
+		checkedDBs[obj.Ref.Database] = true
+		if buf := e.fpBuf[seenBufKey(ws.ID, obj.Ref.Database)]; buf != nil {
+			for _, fp := range buf {
+				if fp.Ref.Type == ddl.TypeFunction || fp.Ref.Type == ddl.TypeProcedure {
+					if _, relevant := groupKeys[overloadGroupKey(fp.Ref)]; relevant {
+						addGroupKey(fp.Ref)
+					}
+				}
+			}
+		}
+	}
+	e.seenMu.Unlock()
 
 	multiDB := cfg.MultiDatabase()
 	lowercase := cfg.Dialect == config.DialectPostgres
@@ -436,7 +598,7 @@ func (e *Engine) ApplySnapshot(
 		if !cfg.AllowsSchemaInDB(obj.Ref.Database, obj.Ref.Schema) || !cfg.AllowsObjectType(string(obj.Ref.Type)) || !cfg.AllowsObjectName(obj.Ref.Name) {
 			continue
 		}
-		overloaded := nameCounts[overloadGroupKey(obj.Ref)] > 1
+		overloaded := len(groupKeys[overloadGroupKey(obj.Ref)]) > 1
 		normDDL := ddl.NormalizeDDL(obj.DDL, cfg.Dialect, obj.Ref.Type, cfg.Normalization)
 		hash := ddl.HashDDL(normDDL)
 		relPath := ddl.RelativePath(obj.Ref, cfg.BaseDir, multiDB, overloaded, lowercase)
@@ -452,13 +614,6 @@ func (e *Engine) ApplySnapshot(
 		prev, existed := st.Objects[key]
 		absPath := ddl.AbsolutePath(ws.RepoPath, relPath)
 
-		// If path changed (e.g., function became overloaded), remove old tracked file safely.
-		if existed && prev.RelativePath != "" && prev.RelativePath != relPath {
-			oldAbs := ddl.AbsolutePath(ws.RepoPath, prev.RelativePath)
-			_ = os.Remove(oldAbs)
-			cleanEmptyDirs(filepath.Dir(oldAbs), cfg.RootDir(ws.RepoPath))
-		}
-
 		// Skip disk write when content hash matches AND file still exists on disk.
 		if existed && prev.ContentHash == hash && prev.RelativePath == relPath && fileExists(absPath) {
 			if obj.Fingerprint != "" && prev.Fingerprint != obj.Fingerprint {
@@ -467,8 +622,75 @@ func (e *Engine) ApplySnapshot(
 				st.Objects[key] = prev
 				stateChanged = true
 			}
+			if _, hasConflict := attr.Conflicts[relPath]; hasConflict {
+				if diskHash, herr := readDiskHash(absPath); herr == nil && diskHash == hash {
+					delete(attr.Conflicts, relPath)
+					attrChanged = true
+				}
+			}
 			report.Unchanged++
 			continue
+		}
+
+		// Conflict protection: when Sync Now pulls an external update, NEVER silently overwrite
+		// a file that the user modified locally in My Changeset.
+		if origin == OriginExternal && fileExists(absPath) {
+			if diskHash, herr := readDiskHash(absPath); herr == nil {
+				if diskHash == hash {
+					// Local file already matches DB content exactly — reconcile state without marking external.
+					st.Objects[key] = state.TrackedObject{
+						Key:          key,
+						Ref:          obj.Ref,
+						RelativePath: relPath,
+						Fingerprint:  obj.Fingerprint,
+						ContentHash:  hash,
+						UpdatedAtMs:  nowMs,
+					}
+					stateChanged = true
+					if _, hadConflict := attr.Conflicts[relPath]; hadConflict {
+						delete(attr.Conflicts, relPath)
+						attrChanged = true
+					}
+					report.Unchanged++
+					continue
+				}
+				isLocalModified := (!existed && !matchesExternalHash(attr, relPath, diskHash)) ||
+					(existed && diskHash != prev.ContentHash && !matchesExternalHash(attr, relPath, diskHash))
+				if isLocalModified {
+					reason := "modified_in_both"
+					if !existed {
+						reason = "added_in_both"
+					}
+					attr.Conflicts[relPath] = state.ConflictEntry{
+						RelativePath: relPath,
+						ObjectKey:    key,
+						LocalHash:    diskHash,
+						DBHash:       hash,
+						Reason:       reason,
+						UpdatedAtMs:  nowMs,
+					}
+					attrChanged = true
+					report.Conflicts = append(report.Conflicts, relPath)
+					continue
+				}
+			}
+		}
+
+		// If path changed (e.g., function became overloaded or signature hash suffix changed),
+		// remove old tracked file safely.
+		if existed && prev.RelativePath != "" && prev.RelativePath != relPath {
+			oldAbs := ddl.AbsolutePath(ws.RepoPath, prev.RelativePath)
+			rmErr := os.Remove(oldAbs)
+			cleanEmptyDirs(filepath.Dir(oldAbs), cfg.RootDir(ws.RepoPath))
+			if origin == OriginExternal && rmErr == nil {
+				attr.External[prev.RelativePath] = state.ExternalEntry{
+					RelativePath: prev.RelativePath,
+					Deleted:      true,
+					ObjectKey:    key,
+					UpdatedAtMs:  nowMs,
+				}
+				attrChanged = true
+			}
 		}
 
 		dir := filepath.Dir(absPath)
@@ -491,6 +713,26 @@ func (e *Engine) ApplySnapshot(
 			Fingerprint:  obj.Fingerprint,
 			ContentHash:  hash,
 			UpdatedAtMs:  nowMs,
+		}
+		if origin == OriginExternal {
+			attr.External[relPath] = state.ExternalEntry{
+				RelativePath: relPath,
+				Hash:         hash,
+				Deleted:      false,
+				ObjectKey:    key,
+				UpdatedAtMs:  nowMs,
+			}
+			if _, hadConflict := attr.Conflicts[relPath]; hadConflict {
+				delete(attr.Conflicts, relPath)
+			}
+			attrChanged = true
+		} else {
+			// User's own DDL via DBX: keep any existing ExternalEntry so git/status
+			// surfaces "mine_on_external" if the user edited on top of an external DB update.
+			if _, hadConflict := attr.Conflicts[relPath]; hadConflict {
+				delete(attr.Conflicts, relPath)
+				attrChanged = true
+			}
 		}
 		if !existed {
 			report.Added = append(report.Added, relPath)
@@ -559,6 +801,20 @@ func (e *Engine) ApplySnapshot(
 					continue
 				}
 				absPath := ddl.AbsolutePath(ws.RepoPath, prev.RelativePath)
+				if origin == OriginExternal && fileExists(absPath) {
+					if diskHash, herr := readDiskHash(absPath); herr == nil && diskHash != prev.ContentHash && !matchesExternalHash(attr, prev.RelativePath, diskHash) {
+						attr.Conflicts[prev.RelativePath] = state.ConflictEntry{
+							RelativePath: prev.RelativePath,
+							ObjectKey:    key,
+							LocalHash:    diskHash,
+							Reason:       "dropped_in_db",
+							UpdatedAtMs:  nowMs,
+						}
+						attrChanged = true
+						report.Conflicts = append(report.Conflicts, prev.RelativePath)
+						continue
+					}
+				}
 				if err := os.Remove(absPath); err == nil {
 					report.Deleted = append(report.Deleted, prev.RelativePath)
 					cleanEmptyDirs(filepath.Dir(absPath), rootDir)
@@ -568,6 +824,16 @@ func (e *Engine) ApplySnapshot(
 					return nil, fmt.Errorf("delete %s: %w", prev.RelativePath, err)
 				}
 				delete(st.Objects, key)
+				if origin == OriginExternal {
+					attr.External[prev.RelativePath] = state.ExternalEntry{
+						RelativePath: prev.RelativePath,
+						Deleted:      true,
+						ObjectKey:    key,
+						UpdatedAtMs:  nowMs,
+					}
+					delete(attr.Conflicts, prev.RelativePath)
+					attrChanged = true
+				}
 			}
 		}
 	}
@@ -579,10 +845,19 @@ func (e *Engine) ApplySnapshot(
 		if stateChanged {
 			e.markDirty(ws.ID)
 		}
+		if attrChanged {
+			e.markAttrDirty(ws.ID)
+		}
 	} else {
 		e.takeDirty(ws.ID)
 		if err := e.store.SaveState(st); err != nil {
 			return nil, err
+		}
+		if attrChanged || e.takeAttrDirty(ws.ID) {
+			e.takeAttrDirty(ws.ID)
+			if err := e.store.SaveAttribution(attr); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if !skipIndexRebuild {
@@ -597,11 +872,24 @@ func (e *Engine) ApplySnapshot(
 // RemoveDroppedObject deletes a single verified dropped object from disk and state.
 // If ref.Signature is empty, removes all tracked objects matching (database, schema, type, name).
 func (e *Engine) RemoveDroppedObject(ws config.WorkspaceMapping, cfg config.TeamConfig, ref ddl.ObjectRef) ([]string, error) {
+	return e.RemoveDroppedObjectWithOrigin(ws, cfg, ref, OriginRealtime)
+}
+
+// RemoveDroppedObjectWithOrigin deletes a verified dropped object and updates attribution according to origin.
+func (e *Engine) RemoveDroppedObjectWithOrigin(ws config.WorkspaceMapping, cfg config.TeamConfig, ref ddl.ObjectRef, origin string) ([]string, error) {
+	origin = normalizeOrigin(origin)
 	st, err := e.store.LoadState(ws.ID)
 	if err != nil {
 		return nil, err
 	}
+	attr, err := e.store.LoadAttribution(ws.ID)
+	if err != nil {
+		return nil, err
+	}
+	nowMs := time.Now().UnixMilli()
+	attrChanged := false
 	var removed []string
+	var removedKeys []string
 	if ref.Signature != "" {
 		key := ref.Key()
 		if prev, ok := st.Objects[key]; ok {
@@ -612,6 +900,7 @@ func (e *Engine) RemoveDroppedObject(ws config.WorkspaceMapping, cfg config.Team
 			cleanEmptyDirs(filepath.Dir(absPath), cfg.RootDir(ws.RepoPath))
 			delete(st.Objects, key)
 			removed = append(removed, prev.RelativePath)
+			removedKeys = append(removedKeys, key)
 		}
 	} else {
 		wantDB := strings.ToLower(ref.Database)
@@ -629,17 +918,127 @@ func (e *Engine) RemoveDroppedObject(ws config.WorkspaceMapping, cfg config.Team
 				cleanEmptyDirs(filepath.Dir(absPath), cfg.RootDir(ws.RepoPath))
 				delete(st.Objects, key)
 				removed = append(removed, prev.RelativePath)
+				removedKeys = append(removedKeys, key)
 			}
 		}
 	}
 	if len(removed) == 0 {
 		return removed, nil
 	}
+	for i, rel := range removed {
+		if origin == OriginExternal {
+			attr.External[rel] = state.ExternalEntry{
+				RelativePath: rel,
+				Deleted:      true,
+				ObjectKey:    removedKeys[i],
+				UpdatedAtMs:  nowMs,
+			}
+			delete(attr.Conflicts, rel)
+			attrChanged = true
+		} else {
+			if _, ok := attr.External[rel]; ok {
+				delete(attr.External, rel)
+				attrChanged = true
+			}
+			if _, ok := attr.Conflicts[rel]; ok {
+				delete(attr.Conflicts, rel)
+				attrChanged = true
+			}
+		}
+	}
 	if err := e.store.SaveState(st); err != nil {
 		return nil, err
 	}
+	if attrChanged {
+		if err := e.store.SaveAttribution(attr); err != nil {
+			return nil, err
+		}
+	}
 	_, _ = e.RebuildIndex(ws.ID)
 	return removed, nil
+}
+
+// InvalidateDiscardedExternal clears state fingerprints (or deletes newly-added object keys)
+// for external files that were discarded back to HEAD, so the next Sync Now remains accurate.
+func (e *Engine) InvalidateDiscardedExternal(workspaceID string, discardedPaths map[string]bool, untrackedPaths map[string]bool) error {
+	if len(discardedPaths) == 0 {
+		return nil
+	}
+	st, err := e.store.LoadState(workspaceID)
+	if err != nil {
+		return err
+	}
+	attr, err := e.store.LoadAttribution(workspaceID)
+	if err != nil {
+		return err
+	}
+	stateChanged := false
+	attrChanged := false
+
+	for rel := range discardedPaths {
+		ext, hasExt := attr.External[rel]
+		if hasExt {
+			if untrackedPaths[rel] && ext.ObjectKey != "" {
+				delete(st.Objects, ext.ObjectKey)
+				stateChanged = true
+			} else if ext.ObjectKey != "" {
+				if obj, ok := st.Objects[ext.ObjectKey]; ok {
+					obj.Fingerprint = ""
+					st.Objects[ext.ObjectKey] = obj
+					stateChanged = true
+				}
+			}
+			delete(attr.External, rel)
+			attrChanged = true
+		}
+		if _, hadConflict := attr.Conflicts[rel]; hadConflict {
+			delete(attr.Conflicts, rel)
+			attrChanged = true
+		}
+	}
+	// Also clear fingerprint for tracked objects matching any discarded relativePath when ObjectKey was empty.
+	for key, obj := range st.Objects {
+		if !discardedPaths[obj.RelativePath] {
+			continue
+		}
+		if untrackedPaths[obj.RelativePath] {
+			delete(st.Objects, key)
+			stateChanged = true
+		} else if obj.Fingerprint != "" {
+			obj.Fingerprint = ""
+			st.Objects[key] = obj
+			stateChanged = true
+		}
+	}
+
+	if stateChanged {
+		if err := e.store.SaveState(st); err != nil {
+			return err
+		}
+		_, _ = e.RebuildIndex(workspaceID)
+	}
+	if attrChanged {
+		if err := e.store.SaveAttribution(attr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readDiskHash(absPath string) (string, error) {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", err
+	}
+	return ddl.HashDDL(string(data)), nil
+}
+
+func matchesExternalHash(attr *state.Attribution, relPath, hash string) bool {
+	if attr == nil {
+		return false
+	}
+	ext, ok := attr.External[relPath]
+	return ok && !ext.Deleted && ext.Hash != "" && ext.Hash == hash
 }
 
 func overloadGroupKey(ref ddl.ObjectRef) string {

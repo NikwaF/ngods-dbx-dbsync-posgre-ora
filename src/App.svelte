@@ -132,7 +132,8 @@
   );
 
   type ChangeRow =
-    | { kind: "header"; key: string; section: "staged" | "unstaged"; count: number }
+    | { kind: "header"; key: string; section: "staged" | "mine" | "external"; count: number }
+    | { kind: "ext-bar"; key: string; count: number }
     | { kind: "file"; key: string; change: FileChange }
     | { kind: "empty"; key: string; text: string };
 
@@ -144,10 +145,30 @@
     return !q ? repoStatus.staged : repoStatus.staged.filter((f) => f.path.toLowerCase().includes(q));
   });
 
-  const filteredUnstaged = $derived.by(() => {
+  const mineUnstagedAll = $derived(
+    repoStatus.unstaged.filter((f) => f.origin !== "external"),
+  );
+  const externalUnstagedAll = $derived(
+    repoStatus.unstaged.filter((f) => f.origin === "external"),
+  );
+  const stagedExternalCount = $derived(
+    repoStatus.staged.filter((f) => f.origin === "external").length,
+  );
+  const stagedEditedOnExternalCount = $derived(
+    repoStatus.staged.filter((f) => f.origin === "mine_on_external").length,
+  );
+
+  const filteredMine = $derived.by(() => {
     const q = changeFilter.trim().toLowerCase();
-    return !q ? repoStatus.unstaged : repoStatus.unstaged.filter((f) => f.path.toLowerCase().includes(q));
+    return !q ? mineUnstagedAll : mineUnstagedAll.filter((f) => f.path.toLowerCase().includes(q));
   });
+
+  const filteredExternal = $derived.by(() => {
+    const q = changeFilter.trim().toLowerCase();
+    return !q ? externalUnstagedAll : externalUnstagedAll.filter((f) => f.path.toLowerCase().includes(q));
+  });
+
+  let externalExpanded = $state(true);
 
   const changeRows = $derived.by<ChangeRow[]>(() => {
     const rows: ChangeRow[] = [
@@ -156,18 +177,35 @@
     for (const ch of filteredStaged) {
       rows.push({ kind: "file", key: `s:${ch.path}`, change: ch });
     }
-    rows.push({ kind: "header", key: "h:unstaged", section: "unstaged", count: filteredUnstaged.length });
-    if (filteredUnstaged.length === 0 && filteredStaged.length === 0) {
-      rows.push({
-        kind: "empty",
-        key: "empty:clean",
-        text: changeFilter.trim()
-          ? "No changed files match filter."
-          : "Working tree clean. Run Sync Now to check for DB changes.",
-      });
+    rows.push({ kind: "header", key: "h:mine", section: "mine", count: filteredMine.length });
+    if (filteredMine.length === 0) {
+      if (filteredStaged.length === 0 && filteredExternal.length === 0) {
+        rows.push({
+          kind: "empty",
+          key: "empty:clean",
+          text: changeFilter.trim()
+            ? "No changed files match filter."
+            : "Working tree clean. Run Sync Now to check for DB changes.",
+        });
+      } else if (!changeFilter.trim()) {
+        rows.push({
+          kind: "empty",
+          key: "empty:mine",
+          text: "No local DBX changes in My Changeset.",
+        });
+      }
     } else {
-      for (const ch of filteredUnstaged) {
+      for (const ch of filteredMine) {
         rows.push({ kind: "file", key: `u:${ch.path}`, change: ch });
+      }
+    }
+    if (filteredExternal.length > 0 || externalUnstagedAll.length > 0) {
+      rows.push({ kind: "header", key: "h:external", section: "external", count: filteredExternal.length });
+      if (externalExpanded) {
+        rows.push({ kind: "ext-bar", key: "bar:external", count: externalUnstagedAll.length });
+        for (const ch of filteredExternal) {
+          rows.push({ kind: "file", key: `e:${ch.path}`, change: ch });
+        }
       }
     }
     return rows;
@@ -463,14 +501,22 @@
         rep.added.length ? `+${rep.added.length}` : "",
         rep.updated.length ? `~${rep.updated.length}` : "",
         rep.deleted.length ? `-${rep.deleted.length}` : "",
+        rep.conflicts?.length ? `⚠${rep.conflicts.length} conflict` : "",
       ].filter(Boolean);
+      if (rep.conflicts?.length) {
+        appendLog({
+          level: "warn",
+          scope: `${activeWorkspace.name} · conflict`,
+          message: `Skipped overwriting ${rep.conflicts.length} local file(s): ${rep.conflicts.slice(0, 5).join(", ")}${rep.conflicts.length > 5 ? "…" : ""}`,
+        });
+      }
       if (!silent || parts.length > 0) {
         const suffix = rep.skippedDelete ? " (delete guard active)" : "";
         showToast(
           parts.length
             ? `Synced ${parts.join(" ")} in ${rep.durationMs}ms${suffix}`
             : `Up to date (${rep.unchanged} unchanged, ${rep.durationMs}ms)${suffix}`,
-          rep.skippedDelete ? "warn" : "ok",
+          rep.conflicts?.length || rep.skippedDelete ? "warn" : "ok",
         );
       }
       await refreshGitStatus();
@@ -596,10 +642,75 @@
     };
   }
 
-  async function handleCommit(pushAfter: boolean, forceGuard = false) {
+  function confirmDiscardExternal(pullAfter: boolean) {
+    if (!activeWorkspace || externalUnstagedAll.length === 0) return;
+    confirmState = {
+      open: true,
+      title: pullAfter ? "Discard External Updates & Pull" : "Discard External DB Updates",
+      message: pullAfter
+        ? `Discard ${externalUnstagedAll.length.toLocaleString()} untouched External DB Update(s) and run git pull? Your My Changeset files and staged files will NOT be touched.`
+        : `Discard ${externalUnstagedAll.length.toLocaleString()} untouched External DB Update(s)? Your My Changeset files and staged files will NOT be touched.`,
+      confirmLabel: pullAfter ? "Discard & Pull" : "Discard External",
+      danger: true,
+      action: async () => {
+        confirmState.open = false;
+        gitBusy = true;
+        gitBusyLabel = pullAfter ? "Discarding external updates & pulling…" : "Discarding external updates…";
+        try {
+          const res = await invoke<{
+            discardedCount: number;
+            pulled?: boolean;
+            pullMessage?: string;
+            pullError?: string;
+          }>("dbsync/git/discardExternal", {
+            workspaceId: activeWorkspace!.id,
+            pullAfter,
+          }, 120000);
+          if (pullAfter && res.pullError) {
+            appendLog({ level: "warn", scope: "git:pull", message: res.pullError });
+            showToast(`Discarded ${res.discardedCount} external file(s), but pull failed: ${res.pullError}`, "warn");
+          } else if (pullAfter) {
+            appendLog({ level: "ok", scope: "git:pull", message: res.pullMessage || "Pull complete" });
+            showToast(`Discarded ${res.discardedCount} external file(s) & pulled latest!`);
+          } else {
+            showToast(`Discarded ${res.discardedCount} external DB update(s)`);
+          }
+          await refreshGitStatus();
+        } catch (e) {
+          showToast(String(e), "err");
+        } finally {
+          gitBusy = false;
+          gitBusyLabel = "";
+        }
+      },
+    };
+  }
+
+  function conflictTooltip(reason?: string): string {
+    if (reason === "dropped_in_db") return "Conflict: dropped in DB while edited locally (kept local file)";
+    if (reason === "added_in_both") return "Conflict: added both locally and in DB (kept local file)";
+    return "Conflict: modified both in My Changeset and in DB (kept local file)";
+  }
+
+  async function handleCommit(pushAfter: boolean, forceGuard = false, forceExternal = false) {
     if (!activeWorkspace) return;
     if (repoStatus.staged.length === 0) {
       showToast("Stage at least one file before committing.", "warn");
+      return;
+    }
+    const isBootstrap = repoStatus.hasHead === false;
+    if (!isBootstrap && stagedExternalCount > 0 && !forceExternal) {
+      confirmState = {
+        open: true,
+        title: "Commit includes External DB Updates",
+        message: `${stagedExternalCount.toLocaleString()} staged file(s) came from External DB Updates (Sync Now), not your local DBX edits.\n\nOnly proceed if you intentionally want to commit those changes under your name.`,
+        confirmLabel: "Commit Anyway",
+        danger: true,
+        action: () => {
+          confirmState.open = false;
+          void handleCommit(pushAfter, forceGuard, true);
+        },
+      };
       return;
     }
     if (branchGuard?.blocked && !branchGuard.warnOnly && !forceGuard) {
@@ -611,7 +722,7 @@
         danger: true,
         action: () => {
           confirmState.open = false;
-          void handleCommit(pushAfter, true);
+          void handleCommit(pushAfter, true, forceExternal);
         },
       };
       return;
@@ -661,7 +772,11 @@
 
   async function handleAISummarize() {
     if (!activeWorkspace) return;
-    const targets = repoStatus.staged.length ? repoStatus.staged : repoStatus.unstaged;
+    const targets = repoStatus.staged.length
+      ? repoStatus.staged
+      : mineUnstagedAll.length
+        ? mineUnstagedAll
+        : repoStatus.unstaged;
     if (targets.length === 0) return;
     gitBusy = true;
     try {
@@ -1035,25 +1150,72 @@
           <div class="vlist-spacer" style="height:{changeRows.length * ROW_H}px">
             {#each visibleChangeRows as { row, top } (row.key)}
               {#if row.kind === "header"}
-                <div class="group-header vrow" style="transform:translateY({top}px)">
-                  <span>{row.section === "staged" ? "STAGED CHANGES" : "CHANGES"} ({row.count.toLocaleString()})</span>
-                  {#if row.section === "staged" && repoStatus.staged.length > 0}
+                <div class={["group-header", "vrow", row.section === "external" && "ext-header"]} style="transform:translateY({top}px)">
+                  {#if row.section === "staged"}
+                    <span>STAGED CHANGES ({row.count.toLocaleString()})</span>
+                    {#if repoStatus.staged.length > 0}
+                      <button
+                        class="mini-action"
+                        type="button"
+                        disabled={gitBusy}
+                        onclick={() => unstagePaths([])}
+                      >
+                        Unstage All
+                      </button>
+                    {/if}
+                  {:else if row.section === "mine"}
+                    <span>MY CHANGESET ({row.count.toLocaleString()})</span>
+                    {#if mineUnstagedAll.length > 0}
+                      <button
+                        class="mini-action"
+                        type="button"
+                        disabled={gitBusy}
+                        onclick={() => stagePaths(mineUnstagedAll.map((f) => f.path))}
+                        title="Stage only My Changeset files (excludes External DB Updates)"
+                      >
+                        Stage All
+                      </button>
+                    {/if}
+                  {:else}
                     <button
-                      class="mini-action"
+                      class="ext-toggle"
                       type="button"
-                      disabled={gitBusy}
-                      onclick={() => unstagePaths([])}
+                      onclick={() => (externalExpanded = !externalExpanded)}
                     >
-                      Unstage All
+                      {externalExpanded ? "▾" : "▸"} EXTERNAL DB UPDATES ({row.count.toLocaleString()})
                     </button>
-                  {:else if row.section === "unstaged" && repoStatus.unstaged.length > 0}
+                    <span class="ext-pill">Sync Now</span>
+                  {/if}
+                </div>
+              {:else if row.kind === "ext-bar"}
+                <div class="ext-bar vrow" style="transform:translateY({top}px)">
+                  <button
+                    class="mini-action"
+                    type="button"
+                    disabled={gitBusy}
+                    onclick={() => stagePaths(externalUnstagedAll.map((f) => f.path))}
+                    title="Deliberately stage External DB Updates"
+                  >
+                    Stage External
+                  </button>
+                  <button
+                    class="mini-action warn-action"
+                    type="button"
+                    disabled={gitBusy}
+                    onclick={() => confirmDiscardExternal(false)}
+                    title="Discard untouched External DB Updates (keeps My Changeset)"
+                  >
+                    Discard
+                  </button>
+                  {#if repoStatus.hasRemote}
                     <button
-                      class="mini-action"
+                      class="mini-action warn-action"
                       type="button"
                       disabled={gitBusy}
-                      onclick={() => stagePaths([])}
+                      onclick={() => confirmDiscardExternal(true)}
+                      title="Discard untouched External DB Updates and git pull"
                     >
-                      Stage All
+                      Discard & Pull
                     </button>
                   {/if}
                 </div>
@@ -1061,13 +1223,27 @@
                 <div class="clean-msg vrow" style="transform:translateY({top}px)">{row.text}</div>
               {:else}
                 <div
-                  class={["file-row", "vrow", viewerMode === "diff" && viewerStaged === row.change.staged && viewerPath === row.change.path && "active"]}
+                  class={[
+                    "file-row",
+                    "vrow",
+                    row.change.origin === "external" && "ext-row",
+                    row.change.origin === "conflict" && "conflict-row",
+                    viewerMode === "diff" && viewerStaged === row.change.staged && viewerPath === row.change.path && "active",
+                  ]}
                   style="transform:translateY({top}px)"
                 >
                   <button class="file-main" type="button" onclick={() => openDiff(row.change)}>
                     <span class={["status-dot", row.change.status]}>{row.change.status}</span>
                     <span class="file-name" title={row.change.path}>{row.change.path}</span>
-                    <span class="obj-tag">{objectTypeTag(row.change.path)}</span>
+                    {#if row.change.origin === "conflict"}
+                      <span class="origin-tag conflict" title={conflictTooltip(row.change.conflictReason)}>CONFLICT</span>
+                    {:else if row.change.origin === "mine_on_external"}
+                      <span class="origin-tag ext-plus" title="Edited on top of an External DB Update — committing includes that DB change in this file.">EXT+</span>
+                    {:else if row.change.origin === "external" && row.change.staged}
+                      <span class="origin-tag ext" title="Staged from External DB Updates (Sync Now)">EXT</span>
+                    {:else}
+                      <span class="obj-tag">{objectTypeTag(row.change.path)}</span>
+                    {/if}
                   </button>
                   {#if row.change.staged}
                     <button
@@ -1107,6 +1283,17 @@
 
         <!-- Commit Box -->
         <div class="commit-box">
+          {#if repoStatus.hasHead !== false && (stagedExternalCount > 0 || stagedEditedOnExternalCount > 0)}
+            <div class="commit-warn">
+              {#if stagedExternalCount > 0}
+                ⚠ {stagedExternalCount} staged External DB update(s)
+              {/if}
+              {#if stagedExternalCount > 0 && stagedEditedOnExternalCount > 0} · {/if}
+              {#if stagedEditedOnExternalCount > 0}
+                {stagedEditedOnExternalCount} edited on top of External (EXT+)
+              {/if}
+            </div>
+          {/if}
           <textarea
             class="dbx-textarea commit-input"
             rows="3"
@@ -1484,6 +1671,76 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     opacity: 0.7;
+  }
+  .group-header.ext-header {
+    border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+    background: color-mix(in srgb, #f59e0b 6%, transparent);
+    opacity: 0.9;
+  }
+  .ext-toggle {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    cursor: pointer;
+    padding: 0;
+    text-align: left;
+  }
+  .ext-pill {
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    color: #f59e0b;
+    text-transform: none;
+  }
+  .ext-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 10px;
+    background: color-mix(in srgb, #f59e0b 4%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+  }
+  .warn-action {
+    color: #f59e0b;
+  }
+  .file-row.ext-row {
+    opacity: 0.84;
+  }
+  .file-row.conflict-row {
+    background: rgba(239, 68, 68, 0.08);
+  }
+  .origin-tag {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+    letter-spacing: 0.02em;
+  }
+  .origin-tag.ext {
+    background: rgba(245, 158, 11, 0.18);
+    color: #f59e0b;
+  }
+  .origin-tag.ext-plus {
+    background: rgba(245, 158, 11, 0.24);
+    color: #fbbf24;
+  }
+  .origin-tag.conflict {
+    background: rgba(239, 68, 68, 0.22);
+    color: #f87171;
+  }
+  .commit-warn {
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+    border: 1px solid rgba(245, 158, 11, 0.28);
   }
   .mini-action {
     border: 0;

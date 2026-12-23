@@ -60,10 +60,13 @@ export interface SyncReport {
   added: string[];
   updated: string[];
   deleted: string[];
+  conflicts?: string[];
   unchanged: number;
   skippedDelete?: boolean;
   durationMs: number;
 }
+
+export type ChangeOrigin = "mine" | "external" | "mine_on_external" | "conflict";
 
 export interface FileChange {
   path: string;
@@ -71,10 +74,13 @@ export interface FileChange {
   status: string;
   staged: boolean;
   untracked?: boolean;
+  origin?: ChangeOrigin;
+  conflictReason?: string;
 }
 
 export interface RepoStatus {
   isRepo: boolean;
+  hasHead?: boolean;
   branch: string;
   upstream?: string;
   ahead: number;
@@ -309,7 +315,7 @@ export async function discoverSchemasForDatabases(
   return { schemasByDb, errorsByDb };
 }
 
-const MAX_PAGES = 40; // Safety cap: up to 200,000 rows per query step (handles giant Oracle-migrated schemas)
+const MAX_PAGES = 200; // Safety cap: up to 1,000,000 rows @ 5000/page (or 100,000 routines @ 500/page)
 const PAGE_SIZE = 5000;
 const MAX_CHUNK_BYTES = 180_000; // Always stay well below DBX plugin bridge request limit (~1-8 MiB)
 
@@ -338,36 +344,53 @@ async function runQueryStepPaginated(
   timeoutMs: number,
   onPage?: (page: number, rowCount: number, truncated: boolean, elapsedMs: number) => void,
 ): Promise<QueryResultPayload> {
-  const maxRows = step.maxRows || PAGE_SIZE;
-  const first = await runQueryStep(connectionId, step, timeoutMs);
-  const firstMaybeMore = Boolean(first.payload.truncated) || first.payload.rows.length >= PAGE_SIZE;
+  const pageSize = Math.max(1, Math.min(PAGE_SIZE, step.maxRows || PAGE_SIZE));
+  const baseSQL = step.sql.replace(/;\s*$/, "");
+  const canPaginate = /ORDER\s+BY/i.test(baseSQL);
+  const hasExplicitLimit = /\bLIMIT\s+\d+/i.test(baseSQL);
+
+  // Enforce LIMIT pageSize on page 1 for PostgreSQL so expensive expressions (e.g. pg_get_functiondef)
+  // are never evaluated across thousands of rows that the host will immediately truncate.
+  const firstStep: QueryStep =
+    dialect === "postgres" && canPaginate && !hasExplicitLimit
+      ? { ...step, sql: `${baseSQL}\nLIMIT ${pageSize}`, maxRows: pageSize }
+      : { ...step, maxRows: pageSize };
+
+  const first = await runQueryStep(connectionId, firstStep, timeoutMs);
+  const firstMaybeMore = Boolean(first.payload.truncated) || first.payload.rows.length >= pageSize;
   onPage?.(1, first.payload.rows.length, firstMaybeMore, first.elapsedMs);
 
-  // Paginate whenever the host signals truncated OR returned a full PAGE_SIZE page.
-  if (!firstMaybeMore || maxRows < PAGE_SIZE || !/ORDER\s+BY/i.test(step.sql)) {
+  // Paginate whenever the host signals truncated OR returned a full pageSize page.
+  if (!firstMaybeMore || !canPaginate || first.payload.rows.length === 0) {
     return first.payload;
   }
 
-  const baseSQL = step.sql.replace(/;\s*$/, "");
   const allRows = [...first.payload.rows];
+  // CRITICAL: Advance offset by ACTUAL rows received (not fixed pageSize) because DBX host.data:read
+  // may truncate a response by byte size (e.g. returning 977 rows instead of 5000).
+  let offset = first.payload.rows.length;
   let truncated = true;
   for (let page = 2; page <= MAX_PAGES; page++) {
-    const offset = (page - 1) * PAGE_SIZE;
     // Use ROWNUM wrapper for Oracle so pagination works on both 11g and 12c+.
     const pagedSQL =
       dialect === "oracle"
-        ? `SELECT * FROM (SELECT dbx_inner_.*, ROWNUM AS dbx_rn_ FROM (${baseSQL}) dbx_inner_ WHERE ROWNUM <= ${offset + PAGE_SIZE}) WHERE dbx_rn_ > ${offset}`
-        : `${baseSQL}\nLIMIT ${PAGE_SIZE} OFFSET ${offset}`;
+        ? `SELECT * FROM (SELECT dbx_inner_.*, ROWNUM AS dbx_rn_ FROM (${baseSQL}) dbx_inner_ WHERE ROWNUM <= ${offset + pageSize}) WHERE dbx_rn_ > ${offset}`
+        : `${baseSQL}\nLIMIT ${pageSize} OFFSET ${offset}`;
     const pagedStep: QueryStep = {
       ...step,
       sql: pagedSQL,
-      maxRows: PAGE_SIZE,
+      maxRows: pageSize,
     };
     const next = await runQueryStep(connectionId, pagedStep, timeoutMs);
-    const maybeMore = Boolean(next.payload.truncated) || next.payload.rows.length >= PAGE_SIZE;
+    const maybeMore = Boolean(next.payload.truncated) || next.payload.rows.length >= pageSize;
     onPage?.(page, next.payload.rows.length, maybeMore, next.elapsedMs);
+    if (next.payload.rows.length === 0) {
+      truncated = false;
+      break;
+    }
     allRows.push(...next.payload.rows);
-    if (!maybeMore || next.payload.rows.length === 0) {
+    offset += next.payload.rows.length;
+    if (!maybeMore) {
       truncated = false;
       break;
     }
@@ -434,6 +457,7 @@ async function applyPayloadChunked(
       {
         workspaceId,
         database,
+        origin: "external",
         results: [
           {
             stepId: payload.stepId,
@@ -451,6 +475,9 @@ async function applyPayloadChunked(
     agg.added.push(...rep.added);
     agg.updated.push(...rep.updated);
     agg.deleted.push(...rep.deleted);
+    if (rep.conflicts?.length) {
+      agg.conflicts = [...(agg.conflicts || []), ...rep.conflicts];
+    }
     agg.unchanged += rep.unchanged;
     agg.durationMs += rep.durationMs;
     done += slice.length;
@@ -564,8 +591,14 @@ async function runCatalogSteps(
           message: `Buffered ${payload.rows.length} ${step.purpose} row(s) in sidecar`,
         });
       }
-      const hasMoreTableSteps = steps.slice(i + 1).some((s) => tableStepIDs.has(s.id));
-      if (!hasMoreTableSteps && tableBufferStarted) {
+      // Flush each table triplet (columns -> constraints -> comments) immediately to keep sidecar memory low.
+      const nextStep = steps[i + 1];
+      const nextIsSiblingTableStep =
+        nextStep &&
+        tableStepIDs.has(nextStep.id) &&
+        nextStep.id !== "pg_columns" &&
+        nextStep.id !== "ora_columns";
+      if (!nextIsSiblingTableStep && tableBufferStarted) {
         progress(`[${scopeLabel}] Building & writing tables…`);
         emit({
           level: "step",
@@ -574,11 +607,14 @@ async function runCatalogSteps(
         });
         const rep = await invoke<SyncReport>(
           "dbsync/tables/flush",
-          { workspaceId: ws.id, database: db, skipStateSave: true },
+          { workspaceId: ws.id, database: db, origin: "external", skipStateSave: true },
           120000,
         );
         totalReport.added.push(...rep.added);
         totalReport.updated.push(...rep.updated);
+        if (rep.conflicts?.length) {
+          totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
+        }
         totalReport.unchanged += rep.unchanged;
         emit({
           level: "ok",
@@ -598,6 +634,9 @@ async function runCatalogSteps(
       });
       totalReport.added.push(...rep.added);
       totalReport.updated.push(...rep.updated);
+      if (rep.conflicts?.length) {
+        totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
+      }
       totalReport.unchanged += rep.unchanged;
       emit({
         level: "ok",
@@ -828,12 +867,16 @@ export async function runHostSync(
         {
           workspaceId: ws.id,
           database: db,
+          origin: "external",
           complete: dbAllComplete,
         },
         120000,
       );
       dbFinalized = true;
       totalReport.deleted.push(...fin.deleted);
+      if (fin.conflicts?.length) {
+        totalReport.conflicts = [...(totalReport.conflicts || []), ...fin.conflicts];
+      }
       totalReport.skippedDelete = totalReport.skippedDelete || fin.skippedDelete;
       emit({
         level: fin.skippedDelete ? "warn" : "ok",
@@ -909,6 +952,7 @@ export async function runTargetedSync(
         const rep = await invoke<SyncReport>("dbsync/apply/dropIfMissing", {
           workspaceId: ws.id,
           database: db,
+          origin: "realtime",
           parsed: ev.parsed,
         });
         merged.deleted.push(...rep.deleted);
@@ -931,6 +975,7 @@ export async function runTargetedSync(
     const rep = await invoke<SyncReport>("dbsync/apply/snapshot", {
       workspaceId: ws.id,
       database: db,
+      origin: "realtime",
       results,
       isFullReconcile: false,
     });

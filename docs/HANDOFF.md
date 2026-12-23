@@ -4,11 +4,38 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.16`)
+## 1. Status Saat Ini (`v0.1.19`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.16-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.16`:**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.19-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.19` (Fix Overload Filename Collision & Fake `EXT+`):**
+  - **Root cause terkonfirmasi di `mcgdata` + `oti` (`24` path tabrakan):**
+    1. `17` path akibat `sanitizeSignature` memotong signature `> 64` char tanpa hash (mis. `excelgen$setbindvariable` 3 overload, `generate_otp_prop_hgjual2` 2 overload), sehingga overload ke-2 menimpa file overload ke-1 dan memicu false-positive `EXT+` di `MY CHANGESET`.
+    2. `4` path akibat overload terpisah di chunk `180 KB` berbeda (`insert_acost_dc`, `tambahplu_efektif53`, `transfer_rak_cid_nonsewa`, `trf_listing_fee_igr`).
+    3. `3` path karena case-insensitive NTFS Windows pada quoted PG identifier berbeda huruf besar/kecil (`seq_mkbpom_unggah`, `ms_dharga`, `results`).
+  - **Fix yang diterapkan:**
+    - `backend/internal/ddl/mapper.go`: saat `len(s) > 64`, gunakan `strings.TrimRight(s[:55], "_") + "_" + hex(sha256(s)[:4])` (tetap `<= 64` char, 0 tabrakan; signature pendek tidak berubah).
+    - `backend/internal/sync/engine.go`: hitung distinct routine key per `(db, schema, type, name)` lintas chunk saat ini, `st.Objects`, dan `fpBuf`; dan hanya catat `Deleted: true` di `attr.External` jika `os.Remove(oldAbs) == nil`.
+    - Regression tests: `TestRelativePath` (`ddl_test.go`) & `TestOverloadDetectionAcrossChunksAndLongSignatures` (`engine_test.go`).
+- **Sebelumnya di `v0.1.18` (Fix `Sync Now` 585.254 ms → incremental ~20s):**
+  - **Root cause terkonfirmasi dari log nyata (`172.31.93.221 mcgdata`):**
+    1. `mcgdata · pg_routines` dipotong DBX berdasarkan byte size di `977` baris (`128s`), tetapi `runQueryStepPaginated` loncat ke `OFFSET 5000` sehingga **7.663** dari **9.497** routine terlewati (termasuk `delete_hgjual` tanpa fingerprint) → setiap `Sync Now` melihat `7.664` new/changed → fallback full catalog.
+    2. `oti · pg_columns` berhenti di `MAX_PAGES = 40` (`200.000` baris, `TRUNCATED`), memotong **865** dari **6.656** tabel → setiap `Sync Now` melihat `865` new/changed → fallback full catalog.
+  - **Fix yang diterapkan:**
+    - `src/lib/api.ts`: cursor offset aktual `offset += next.payload.rows.length`, `LIMIT pageSize` di page 1 untuk PostgreSQL, `MAX_PAGES = 200`, dan flush streaming tabel per triplet (`columns -> constraints -> comments`).
+    - `backend/internal/sync/postgres.go`: `pg_routines` memakai `MaxRows: 500`, deferred `pg_get_functiondef(s.oid)` di outer SELECT, serta tiebreaker `p.oid`; `buildSelectiveCatalogPlan` memecah `changedRefs` ke batch `200` (mendukung hingga `2.000` objek selektif).
+    - `backend/main.go`: naikkan threshold `useFull` di `dbsync/fp/diff` dari `200` menjadi `2000`.
+    - Test regresi `TestPostgresSelectiveBatchingAndRoutinesPageSize` di `backend/internal/sync/engine_test.go`.
+- **Sebelumnya di `v0.1.17`:**
+  - **Changeset Attribution (`My Changeset` vs `External DB Updates`):**
+    - Metadata lokal per device di `DBX_PLUGIN_DATA_DIR/attribution/<workspaceId>.json` (di-cache di memori, tidak membebani `states/<ws>.json` dan tidak pernah di-commit ke Git).
+    - `● Live` (`OriginRealtime`) masuk `My Changeset`; `Sync Now` / polling (`OriginExternal`) masuk `External DB Updates` (termasuk objek `DROP`).
+    - **Conflict Guard:** `Sync Now` tidak menimpa/menghapus file yang sedang diedit lokal di `My Changeset` — menandai `CONFLICT` (`modified_in_both` / `added_in_both` / `dropped_in_db`) dan menjaga `Fingerprint`/`ContentHash` state sebelumnya.
+    - **Edited on top of External (`EXT+`):** mengedit file External otomatis menaikkan file ke `My Changeset` dengan badge `EXT+` (jika versi External sudah ter-stage, entry `Staged` tetap berlabel `EXT` via `git show :path`).
+    - **`Stage All`** hanya meng-stage `My Changeset`; **`Stage External`**, **`Discard`**, dan **`Discard & Pull`** (`dbsync/git/discardExternal`) khusus grup `External DB Updates` (otomatis meng-invalidate fingerprint state untuk file yang di-discard).
+    - Konfirmasi peringatan sebelum commit jika ada file `EXT` ter-stage (dilewati saat initial bootstrap tanpa `HEAD`).
+    - Batching `git add`/`reset`/`checkout` per `100` path untuk menghindari batas panjang command line Windows.
+- **Sebelumnya di `v0.1.16`:**
   - **Fase 4 — 2-Way Drift Detection & Deploy Preview (`backend/internal/deploy`, `src/lib/DeployModal.svelte`):** deteksi drift lokal Git → DB (`modified`/`added`/`deleted`), `CREATE OR REPLACE` otomatis, column-level `ALTER TABLE` diff vs `git HEAD`, terminator `/` Oracle PL/SQL, safe commented `DROP` default, Branch-Env Guard, Export `migrations/*.sql`, dan Verify/Re-sync DB (jujur terhadap batasan `host.data:read` read-only).
   - **Cross-Platform OS Keyring (`backend/internal/creds`):** Windows (`advapi32.dll`), macOS Keychain (`security -i` stdin), Linux Secret Service (`secret-tool` stdin), fallback `keyring_other.go` + `keyring_test.go`.
   - **CI & `dbx-store` Metadata:** `.github/workflows/ci.yml` (test matrix + cross-compile 4 target OS/arch) & `.dbx-store.json` lengkap (`releaseNotes`, `tags`, `id-ID`, `zh-CN`).
@@ -83,14 +110,17 @@ npx -y @dbx-app/plugin-cli package .
 7. **Modal drag-select trap:** `SettingsModal.svelte` menonaktifkan penutupan via klik backdrop agar tidak tertutup saat drag-select / copy-paste; `ConfirmDialog` & `FuzzyFinder` memakai guard `backdropMouseDown`.
 8. **Git timeouts untuk repo besar:** `Stage`/`Unstage` `120s`, `Commit` `120s` (UI `180s`), `Push` `180s`, dan semua error/output Git tercatat di Verbose Sync Log Drawer.
 9. **Escaping `%` di Go `fmt.Sprintf`:** Di query SQL dengan `LIKE 'SYS_C%%'`, selalu gunakan `%%`.
+10. **Byte-size truncation pagination trap (DBX `host.data:read`):** DBX bisa mengembalikan `< maxRows` (mis. `977` dari `5000` pada `pg_routines`) dengan `truncated: true`. **Jangan pernah** pakai `offset = (page - 1) * PAGE_SIZE` — selalu gunakan cursor aktual `offset += rows.length`, dan terapkan `LIMIT pageSize` di page 1 untuk query PG berbiaya tinggi seperti `pg_get_functiondef`.
+11. **Overload filename collision trap:** Jangan memotong signature PG panjang tanpa suffix hash (bisa menimpa overload berbeda dan memicu false-positive `EXT+`), dan selalu hitung jumlah key unik routine lintas chunk (`st.Objects` + `fpBuf`).
 
 ---
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata Fase 4 (`↑ Deploy`) di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.16-windows-x64.dbxp`, coba edit 1 file view/procedure/table lokal → buka tombol **`↑ Deploy`** → verifikasi diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
+1. **Uji Nyata `v0.1.19` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.19-windows-x64.dbxp`, jalankan `Sync Now` untuk memverifikasi `21` collision overloaded PG (`17` signature panjang + `4` lintas chunk) sudah terpisah ke file unik tanpa `EXT+` palsu, dan uji `Sync Now` ke-2 berjalan incremental (~20 detik).
+   - Uji juga Fase 4 (`↑ Deploy`): edit 1 file view/procedure/table lokal → cek diff `ALTER TABLE` / `CREATE OR REPLACE`, Branch-Env Guard, Copy SQL, Export `migrations/*.sql`, dan eksekusi di DBX SQL Editor lalu `● Live` auto-reconcile.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Push repo ke GitHub, buat GitHub Release tag `v0.1.16` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.19` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).
