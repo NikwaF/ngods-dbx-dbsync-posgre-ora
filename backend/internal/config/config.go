@@ -85,6 +85,12 @@ type TeamConfig struct {
 	Objects         ObjectFilter           `json:"objects"`
 	Normalization   NormalizationConfig    `json:"normalization"`
 	BranchGuards    map[string]BranchGuard `json:"branchGuards,omitempty"`
+	Lockfile        *bool                  `json:"lockfile,omitempty"`
+}
+
+// LockfileEnabled reports whether committed .dbsync.lock sharing is enabled (default: true).
+func (c *TeamConfig) LockfileEnabled() bool {
+	return c.Lockfile == nil || *c.Lockfile
 }
 
 // FilterRule holds include/exclude glob patterns.

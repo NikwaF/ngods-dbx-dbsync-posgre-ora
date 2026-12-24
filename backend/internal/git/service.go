@@ -618,15 +618,83 @@ func (s *Service) Commit(ctx context.Context, repoPath, message string) (string,
 	return "Committed successfully", nil
 }
 
-// Push pushes current branch to remote origin (setting upstream when requested or missing).
-func (s *Service) Push(ctx context.Context, repoPath string, setUpstream bool) (string, error) {
-	status, err := s.Status(ctx, repoPath)
+// HasHEAD reports whether the repository has at least one commit.
+func (s *Service) HasHEAD(ctx context.Context, repoPath string) bool {
+	_, _, err := s.run(ctx, repoPath, "rev-parse", "--verify", "-q", "HEAD")
+	return err == nil
+}
+
+// StagedChanges returns the currently staged paths (and whether HEAD exists) quickly
+// without scanning the working tree (`git diff --cached --name-status -z` or `git ls-files`).
+func (s *Service) StagedChanges(ctx context.Context, repoPath string) ([]FileChange, bool, error) {
+	hasHEAD := s.HasHEAD(ctx, repoPath)
+	if !hasHEAD {
+		out, stderr, err := s.run(ctx, repoPath, "ls-files", "--cached", "-z")
+		if err != nil {
+			return nil, false, fmt.Errorf("git ls-files failed: %s", strings.TrimSpace(stderr))
+		}
+		var staged []FileChange
+		for _, p := range strings.Split(out, "\x00") {
+			if p == "" {
+				continue
+			}
+			staged = append(staged, FileChange{
+				Path:   filepath.ToSlash(p),
+				Status: "A",
+				Staged: true,
+			})
+		}
+		return staged, false, nil
+	}
+
+	out, stderr, err := s.run(ctx, repoPath, "diff", "--cached", "--name-status", "-z")
 	if err != nil {
-		return "", err
+		return nil, true, fmt.Errorf("git diff --cached failed: %s", strings.TrimSpace(stderr))
+	}
+	tokens := strings.Split(out, "\x00")
+	var staged []FileChange
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "" {
+			continue
+		}
+		status := string(tok[0])
+		if (status == "R" || status == "C") && i+2 < len(tokens) {
+			orig := filepath.ToSlash(tokens[i+1])
+			dst := filepath.ToSlash(tokens[i+2])
+			staged = append(staged, FileChange{
+				Path:     dst,
+				OrigPath: orig,
+				Status:   status,
+				Staged:   true,
+			})
+			i += 2
+			continue
+		}
+		if i+1 < len(tokens) {
+			p := filepath.ToSlash(tokens[i+1])
+			staged = append(staged, FileChange{
+				Path:   p,
+				Status: status,
+				Staged: true,
+			})
+			i++
+		}
+	}
+	return staged, true, nil
+}
+
+// Push pushes current branch to remote origin (setting upstream when requested or missing).
+// Uses fast rev-parse checks (~20ms) instead of a full `git status -uall` scan so large repos never time out before pushing.
+func (s *Service) Push(ctx context.Context, repoPath string, setUpstream bool) (string, error) {
+	branch, _ := s.CurrentBranch(ctx, repoPath)
+	hasUpstream := false
+	if _, _, uerr := s.run(ctx, repoPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uerr == nil {
+		hasUpstream = true
 	}
 	args := []string{"push"}
-	if setUpstream || (status.Upstream == "" && status.Branch != "") {
-		args = append(args, "-u", "origin", status.Branch)
+	if setUpstream || (!hasUpstream && branch != "" && branch != "HEAD") {
+		args = append(args, "-u", "origin", branch)
 	}
 	pushCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
@@ -842,6 +910,23 @@ func SuggestCommitMessage(changes []FileChange) string {
 	if len(changes) == 0 {
 		return "chore(db): update schema objects"
 	}
+	// Ignore .dbsync.lock in commit summary when other files are present.
+	filtered := make([]FileChange, 0, len(changes))
+	hasLock := false
+	for _, c := range changes {
+		if strings.EqualFold(filepath.ToSlash(strings.TrimSpace(c.Path)), ".dbsync.lock") {
+			hasLock = true
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if len(filtered) == 0 {
+		if hasLock {
+			return "chore(db): update .dbsync.lock"
+		}
+		return "chore(db): update schema objects"
+	}
+	changes = filtered
 	added, modified, deleted := 0, 0, 0
 	var labels []string
 	for _, c := range changes {

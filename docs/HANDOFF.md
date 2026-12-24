@@ -4,11 +4,15 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.26`)
+## 1. Status Saat Ini (`v0.1.27`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.26-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.26`:** Shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (plus hint di tooltip trigger).
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.27-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.27` (Shared `.dbsync.lock` Skip Initial Sync + Fix Git Stage/Commit/Push Repo Besar):**
+  - **Portable Team Lockfile (`.dbsync.lock`):** Format TSV terurut 1 baris/objek (`backend/internal/state/lockfile.go`) tanpa `connectionId`/`workspaceId`/path lokal, aktif default (`"lockfile": true` di `.dbsync.json`), commit-synced otomatis saat Commit di plugin (hanya update entry file `.sql` yang di-stage), auto-hydrate saat dev baru clone (**0 initial sync** → Fuzzy Finder, Deploy Drift, & delta `Sync Now` langsung aktif), dan smart-merge saat `.dbsync.lock` berubah setelah `git pull`/checkout (mempertahankan state lokal file dirty/uncommitted).
+  - **UI & Onboarding Fix:** Tombol `Generate / Sync .dbsync.lock` di `SettingsModal` + banner tipis opsional (dismissible) jika repo punya state lokal tapi belum punya `.dbsync.lock`, badge `LOCK`/`CFG` di `pathUtils.ts`, dan fix bug `SettingsModal` New Workspace agar auto-load `.dbsync.json` + deteksi `.dbsync.lock` saat path repo diisi (mencegah `.dbsync.json` tim ketimpa kosong).
+  - **Fix 3 Bug Git Repo Besar:** Byte-chunking `<=150 KB` di `bulkStage`/`bulkUnstage`/`confirmDiscardBatch` + timeout `discard` 120s (`chunkPathsByBytes`), pisah `Commit & Push` menjadi 2 RPC berurutan (`commit` → `push`), dan optimasi `git.Service.Push()` memakai `CurrentBranch` + cek `@{u}` (~20ms, tidak lagi memanggil full `git status -uall` 30s).
+- **Sebelumnya di `v0.1.26`:** Shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (plus hint di tooltip trigger).
 - **Sebelumnya di `v0.1.25` (fzf-style Searchable Workspace Picker):**
   - `src/lib/WorkspacePicker.svelte`: menggantikan `<select>` native di topbar dengan dropdown searchable bergaya fzf (multi-token subsequence fuzzy match di `name`, `dialect`, `environment`, `defaultDatabase`, `repoPath`, highlight `<mark>`, badge `PG`/`ORA` & env, path repo di baris kedua, keyboard-first `↑↓` / `Ctrl+N`/`Ctrl+P` / `Enter` / `Esc`, click-outside close).
   - `src/App.svelte`: integrasi `WorkspacePicker` + sinkronisasi `open` state dengan `Escape` dan branch popover.
@@ -155,11 +159,11 @@ npx -y @dbx-app/plugin-cli package .
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.26` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.26-windows-x64.dbxp`, coba shortcut **`Ctrl+Shift+O`** untuk toggle switcher workspace bergaya fzf di topbar (ketik multi-token mis. `pg oti prod`, navigasi `↑↓`/`Ctrl+N`/`Ctrl+P`/`Enter`/`Esc`).
-   - Lanjutkan uji `↑ Deploy` (fitur `v0.1.24`) pada repo 38k objek: scan pertama akan melakukan 1× auto-backfill `GitBlobSHA1` cepat (raw-hash skip + 16 worker), scan kedua dst. harus turun drastis ke **`<1 detik`**, dan centang/batal centang preview instan **`<50 ms`**!
-   - Coba klik baris objek di DeployModal (auto-jump & highlight blok SQL + `Copy item SQL`), pindah tab `Item Diff`, preset `Safe`, checkbox per fase deploy, dan `↑↓`/`Space`.
+1. **Uji Nyata `v0.1.27` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.27-windows-x64.dbxp`, buka repo eksisting (`pg-172.31.93.221-mcgdata` / `pg-172.31.93.221-oti`), klik **`Generate .dbsync.lock`** di banner atau Settings → stage & commit `.dbsync.lock` (+ `.dbsync.json` jika belum) → push ke Gitea.
+   - Uji dev baru (atau workspace baru ke hasil `git clone`): paste folder repo di New Workspace → pastikan `.dbsync.json` & `.dbsync.lock` auto-terdeteksi, klik Save → **Fuzzy Finder**, **Deploy Drift**, dan delta **`Sync Now`** langsung jalan tanpa initial full sync.
+   - Uji `Ctrl+Shift+O` untuk Workspace Picker, dan uji stage/commit/push massal.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.26` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.27` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.26"
+	pluginVersion = "0.1.27"
 )
 
 type plugin struct {
@@ -66,6 +66,11 @@ func newPlugin() (*plugin, error) {
 	go func() {
 		if workspaces, err := store.ListWorkspaces(); err == nil {
 			for _, ws := range workspaces {
+				if cfg, _, cerr := config.LoadTeamConfig(ws.RepoPath, ws.Dialect); cerr == nil && cfg.LockfileEnabled() {
+					if st, serr := store.LoadState(ws.ID); serr == nil && len(st.Objects) == 0 {
+						_, _, _, _ = store.HydrateOrMergeFromLock(ws.ID, ws.RepoPath, nil)
+					}
+				}
 				_, _ = p.engine.RebuildIndex(ws.ID)
 			}
 		}
@@ -144,8 +149,20 @@ func (p *plugin) Handle(
 		if err := p.store.UpsertWorkspace(ws); err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
+		hydrated := false
+		hydratedCount := 0
+		if cfg, _, cerr := config.LoadTeamConfig(ws.RepoPath, ws.Dialect); cerr == nil && cfg.LockfileEnabled() {
+			if st, serr := p.store.LoadState(ws.ID); serr == nil && len(st.Objects) == 0 {
+				hydrated, hydratedCount, _, _ = p.store.HydrateOrMergeFromLock(ws.ID, ws.RepoPath, nil)
+			}
+		}
 		_, _ = p.engine.RebuildIndex(ws.ID)
-		return map[string]any{"ok": true, "workspace": ws}, nil
+		return map[string]any{
+			"ok":            true,
+			"workspace":     ws,
+			"hydrated":      hydrated,
+			"hydratedCount": hydratedCount,
+		}, nil
 
 	case "dbsync/workspaces/delete":
 		var req struct {
@@ -157,6 +174,9 @@ func (p *plugin) Handle(
 		if err := p.store.DeleteWorkspace(req.WorkspaceID); err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
+		p.driftMu.Lock()
+		delete(p.driftCache, req.WorkspaceID)
+		p.driftMu.Unlock()
 		_ = creds.Delete(req.WorkspaceID)
 		return map[string]any{"ok": true}, nil
 
@@ -167,14 +187,54 @@ func (p *plugin) Handle(
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
 			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
 		}
+		var lockSum state.LockSummary
+		lockEnabled := true
+		hydrated := false
+		if ws, cfg, _, perr := p.loadContext(req.WorkspaceID); perr == nil {
+			lockEnabled = cfg.LockfileEnabled()
+			if lockEnabled {
+				if st0, serr := p.store.LoadState(req.WorkspaceID); serr == nil && len(st0.Objects) == 0 {
+					var merged int
+					hydrated, merged, lockSum, _ = p.store.HydrateOrMergeFromLock(ws.ID, ws.RepoPath, nil)
+					if hydrated && merged > 0 {
+						_, _ = p.engine.RebuildIndex(ws.ID)
+					}
+				} else {
+					lockSum, _ = p.store.ReadLockSummary(ws.RepoPath)
+				}
+			} else {
+				lockSum, _ = p.store.ReadLockSummary(ws.RepoPath)
+			}
+		}
 		st, err := p.store.LoadState(req.WorkspaceID)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
 		return map[string]any{
-			"lastSyncedMs": st.LastSyncedMs,
-			"objectCount":  len(st.Objects),
+			"lastSyncedMs":    st.LastSyncedMs,
+			"objectCount":     len(st.Objects),
+			"lockEnabled":     lockEnabled,
+			"lockExists":      lockSum.Exists,
+			"lockObjectCount": lockSum.ObjectCount,
+			"hydrated":        hydrated,
 		}, nil
+
+	case "dbsync/lockfile/export":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		ws, cfg, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		sum, err := p.store.ExportFullLockFile(ws.ID, ws.RepoPath, cfg.Dialect, ws.DefaultDatabase)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		return map[string]any{"ok": true, "summary": sum}, nil
 
 	// --- .dbsync.json team config ---
 	case "dbsync/config/get":
@@ -185,11 +245,13 @@ func (p *plugin) Handle(
 		if err := json.Unmarshal(params, &req); err != nil || req.RepoPath == "" {
 			return nil, dbxpluginsdk.NewError(-32602, "repoPath is required")
 		}
-		cfg, exists, err := config.LoadTeamConfig(req.RepoPath, req.Dialect)
+		cleaned := config.CleanRepoPath(req.RepoPath)
+		cfg, exists, err := config.LoadTeamConfig(cleaned, req.Dialect)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
-		return map[string]any{"config": cfg, "exists": exists}, nil
+		lockSum, _ := p.store.ReadLockSummary(cleaned)
+		return map[string]any{"config": cfg, "exists": exists, "lockSummary": lockSum}, nil
 
 	case "dbsync/config/save":
 		var req struct {
@@ -261,6 +323,24 @@ func (p *plugin) Handle(
 		}
 		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
 			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		if ws, cfg, _, perr := p.loadContext(req.WorkspaceID); perr == nil && cfg.LockfileEnabled() {
+			// Ensure local state is hydrated/merged if user pulled .dbsync.lock in terminal before Sync Now.
+			if sum, serr := p.store.ReadLockSummary(ws.RepoPath); serr == nil && sum.Exists {
+				if st0, stErr := p.store.LoadState(ws.ID); stErr == nil && (len(st0.Objects) == 0 || st0.LastLockHash != sum.FileHash) {
+					var dirty map[string]bool
+					if gst, gerr := p.git.Status(context.Background(), ws.RepoPath); gerr == nil && gst.IsRepo {
+						dirty = make(map[string]bool, len(gst.Staged)+len(gst.Unstaged))
+						for _, ch := range gst.Staged {
+							dirty[ch.Path] = true
+						}
+						for _, ch := range gst.Unstaged {
+							dirty[ch.Path] = true
+						}
+					}
+					p.syncLockState(ws, cfg, dirty)
+				}
+			}
 		}
 		p.engine.ResetFingerprintBuffer(req.WorkspaceID, req.Database)
 		return map[string]any{"ok": true}, nil
@@ -704,11 +784,20 @@ func (p *plugin) Handle(
 		if req.WorkspaceID != "" {
 			if ws, cfg, _, perr := p.loadContext(req.WorkspaceID); perr == nil {
 				repoPath = ws.RepoPath
-				st, err := p.git.Status(context.Background(), repoPath)
+				ctx := context.Background()
+				st, err := p.git.Status(ctx, repoPath)
 				if err != nil {
 					return nil, dbxpluginsdk.NewError(-32000, err.Error())
 				}
-				p.annotateGitStatus(context.Background(), ws, st)
+				p.annotateGitStatus(ctx, ws, st)
+				dirtyPaths := make(map[string]bool, len(st.Staged)+len(st.Unstaged))
+				for _, ch := range st.Staged {
+					dirtyPaths[ch.Path] = true
+				}
+				for _, ch := range st.Unstaged {
+					dirtyPaths[ch.Path] = true
+				}
+				hydrated, mergedCount, lockSum := p.syncLockState(ws, cfg, dirtyPaths)
 				blocked, warnOnly, pat := cfg.CheckBranchGuard(ws.Environment, st.Branch)
 				guard = map[string]any{
 					"blocked":  blocked,
@@ -722,6 +811,13 @@ func (p *plugin) Handle(
 					"status":          st,
 					"branchGuard":     guard,
 					"suggestedCommit": gitpkg.SuggestCommitMessage(changes),
+					"lockfile": map[string]any{
+						"enabled":     cfg.LockfileEnabled(),
+						"exists":      lockSum.Exists,
+						"objectCount": lockSum.ObjectCount,
+						"hydrated":    hydrated,
+						"mergedCount": mergedCount,
+					},
 				}, nil
 			}
 		}
@@ -899,7 +995,8 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		branch, err := p.git.CurrentBranch(context.Background(), ws.RepoPath)
+		ctx := context.Background()
+		branch, err := p.git.CurrentBranch(ctx, ws.RepoPath)
 		if err != nil {
 			branch = ""
 		}
@@ -907,18 +1004,37 @@ func (p *plugin) Handle(
 		if blocked && !warnOnly && !req.ForceGuard {
 			return nil, dbxpluginsdk.NewError(-32010, fmt.Sprintf("Branch-Env Guard: env %q is blocked from committing to branch %q (rule %q)", ws.Environment, branch, pat))
 		}
-		commitOut, err := p.git.Commit(context.Background(), ws.RepoPath, req.Message)
+		lockUpdated := false
+		if cfg.LockfileEnabled() {
+			if stagedChanges, hasHEAD, serr := p.git.StagedChanges(ctx, ws.RepoPath); serr == nil && len(stagedChanges) > 0 {
+				lockInputs := make([]state.StagedPathChange, 0, len(stagedChanges))
+				for _, ch := range stagedChanges {
+					lockInputs = append(lockInputs, state.StagedPathChange{
+						Path:     ch.Path,
+						OrigPath: ch.OrigPath,
+						Status:   ch.Status,
+					})
+				}
+				if updated, _, lerr := p.store.SyncLockFileForStaged(ws.ID, ws.RepoPath, cfg.Dialect, ws.DefaultDatabase, hasHEAD, lockInputs); lerr == nil && updated {
+					if stageErr := p.git.Stage(ctx, ws.RepoPath, []string{state.LockFileName}); stageErr != nil {
+						return nil, dbxpluginsdk.NewError(-32000, "Failed to stage .dbsync.lock: "+stageErr.Error())
+					}
+					lockUpdated = true
+				}
+			}
+		}
+		commitOut, err := p.git.Commit(ctx, ws.RepoPath, req.Message)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
 		pushOut := ""
 		if req.Push {
-			pushOut, err = p.git.Push(context.Background(), ws.RepoPath, false)
+			pushOut, err = p.git.Push(ctx, ws.RepoPath, false)
 			if err != nil {
 				return nil, dbxpluginsdk.NewError(-32000, "Committed, but push failed: "+err.Error())
 			}
 		}
-		return map[string]any{"ok": true, "commit": commitOut, "push": pushOut}, nil
+		return map[string]any{"ok": true, "commit": commitOut, "push": pushOut, "lockUpdated": lockUpdated}, nil
 
 	case "dbsync/git/push":
 		var req struct {
@@ -1133,12 +1249,24 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
+		ctx := context.Background()
+		snap, _ := p.git.CaptureDriftSnapshot(ctx, ws.RepoPath)
+		if snap != nil && snap.IsRepo {
+			dirtyAll := make(map[string]bool, len(snap.DirtyPaths)+len(snap.UntrackedPaths))
+			for k := range snap.DirtyPaths {
+				dirtyAll[k] = true
+			}
+			for _, u := range snap.UntrackedPaths {
+				dirtyAll[u] = true
+			}
+			p.syncLockState(ws, cfg, dirtyAll)
+		} else {
+			p.syncLockState(ws, cfg, nil)
+		}
 		st, err := p.store.LoadState(ws.ID)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
-		ctx := context.Background()
-		snap, _ := p.git.CaptureDriftSnapshot(ctx, ws.RepoPath)
 		var gitIn *deploy.GitDriftInput
 		branch := ""
 		var guard map[string]any
@@ -1300,6 +1428,24 @@ func (p *plugin) Handle(
 	default:
 		return nil, dbxpluginsdk.MethodNotFound(method)
 	}
+}
+
+func (p *plugin) syncLockState(ws config.WorkspaceMapping, cfg config.TeamConfig, dirtyPaths map[string]bool) (bool, int, state.LockSummary) {
+	if !cfg.LockfileEnabled() {
+		sum, _ := p.store.ReadLockSummary(ws.RepoPath)
+		return false, 0, sum
+	}
+	changed, mergedCount, sum, err := p.store.HydrateOrMergeFromLock(ws.ID, ws.RepoPath, dirtyPaths)
+	if err != nil {
+		return false, 0, sum
+	}
+	if changed {
+		p.driftMu.Lock()
+		delete(p.driftCache, ws.ID)
+		p.driftMu.Unlock()
+		_, _ = p.engine.RebuildIndex(ws.ID)
+	}
+	return changed, mergedCount, sum
 }
 
 func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMapping, st *gitpkg.RepoStatus) {

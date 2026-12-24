@@ -53,6 +53,29 @@ export function parseObjectPath(relPath: string): ParsedObjectPath {
   }
 
   const dir = parts.slice(0, -1).join("/");
+  const lowerFile = file.toLowerCase();
+  if (lowerFile === ".dbsync.lock") {
+    return {
+      fullPath: clean,
+      name: file,
+      dir: dir || ".",
+      groupKey: dir || "root",
+      typeRaw: "lock",
+      typeShort: "LOCK",
+      typeTone: "index",
+    };
+  }
+  if (lowerFile === ".dbsync.json") {
+    return {
+      fullPath: clean,
+      name: file,
+      dir: dir || ".",
+      groupKey: dir || "root",
+      typeRaw: "config",
+      typeShort: "CFG",
+      typeTone: "meta",
+    };
+  }
   return {
     fullPath: clean,
     name,

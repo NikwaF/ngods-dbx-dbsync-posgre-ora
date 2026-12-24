@@ -143,7 +143,7 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.26`)
+### Selesai (`v0.1.0` → `v0.1.27`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -159,7 +159,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.26`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.27`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -190,6 +190,7 @@ DBX Desktop (Host)
     - **`DeployModal.svelte` UX:** Group sesuai urutan eksekusi deploy (`1. Types & Sequences` → `7. Drops`) dengan checkbox per fase + toggle Flat, preset `All / Safe / None`, default safety `deleted` unchecked, pisahkan checkbox vs klik baris untuk auto-jump & highlight blok SQL (`PreviewSection.StartLine..EndLine`) + `Copy item SQL`, tab `Migration SQL | Item Diff`, badge warning per item, keyboard `↑↓`/`Space`, serta non-destructive rescan dengan cache reopen instan.
   - `v0.1.25`: **fzf-style Searchable Workspace Picker (`src/lib/WorkspacePicker.svelte`, `src/App.svelte`)**: ganti `<select>` bawaan di topbar dengan popover searchable multi-token fuzzy match (`name`, `dialect`, `environment`, `defaultDatabase`, `repoPath`), highlight `<mark>`, badge `PG`/`ORA` & env, path repo di baris kedua, navigasi keyboard (`↑↓`, `Ctrl+N`/`Ctrl+P`, `Enter`, `Esc`), dan click-outside close.
   - `v0.1.26`: Tambah shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (beserta hint di tooltip trigger).
+  - `v0.1.27`: **Portable Team Lockfile (`.dbsync.lock`) & Git Large-Repo Reliability Fixes**: TSV terurut 1 baris/objek (`internal/state/lockfile.go`), aktif default (`lockfile: true`), commit-synced khusus file `.sql` yang di-stage, auto-hydrate & smart-merge setelah `git pull` (mempertahankan state lokal file dirty), tombol `Generate / Sync .dbsync.lock` di Settings + banner dismissible, fix bug onboarding `SettingsModal` New Workspace (auto-load `.dbsync.json` & deteksi `.dbsync.lock`), serta fix byte-chunking `bulkStage`/`bulkUnstage`/`discard`, split RPC `Commit & Push`, dan fast `Push()` tanpa full `git status`.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
@@ -218,6 +219,6 @@ DBX Desktop (Host)
    - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
 
 ### Roadmap Berikutnya (Opsional)
-1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.26` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.27` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
 2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
 3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

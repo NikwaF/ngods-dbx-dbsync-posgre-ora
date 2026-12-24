@@ -203,4 +203,22 @@ func TestPathspecSingleProcessAndReadIndexBlobs(t *testing.T) {
 	if strings.ReplaceAll(string(restored), "\r\n", "\n") != contentA {
 		t.Fatalf("expected restored content %q, got %q", contentA, string(restored))
 	}
+
+	// Verify StagedChanges and SuggestCommitMessage ignore .dbsync.lock when SQL files are present.
+	if err := os.WriteFile(filepath.Join(repo, ".dbsync.lock"), []byte("# dbsync-lock\tv1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Stage(ctx, repo, []string{".dbsync.lock", relB}); err != nil {
+		t.Fatalf("Stage lock+sql failed: %v", err)
+	}
+	staged, hasHEAD, err := svc.StagedChanges(ctx, repo)
+	if err != nil || !hasHEAD || len(staged) != 2 {
+		t.Fatalf("unexpected StagedChanges: staged=%+v hasHEAD=%v err=%v", staged, hasHEAD, err)
+	}
+	if msg := SuggestCommitMessage(staged); strings.Contains(msg, ".dbsync.lock") {
+		t.Fatalf("expected commit suggestion to ignore .dbsync.lock when SQL files exist, got %q", msg)
+	}
+	if msg := SuggestCommitMessage([]FileChange{{Path: ".dbsync.lock", Status: "A", Staged: true}}); !strings.Contains(msg, ".dbsync.lock") {
+		t.Fatalf("expected lock-only commit suggestion to mention .dbsync.lock, got %q", msg)
+	}
 }

@@ -29,6 +29,7 @@ type TrackedObject struct {
 type WorkspaceState struct {
 	WorkspaceID  string                   `json:"workspaceId"`
 	LastSyncedMs int64                    `json:"lastSyncedMs"`
+	LastLockHash string                   `json:"lastLockHash,omitempty"`
 	Objects      map[string]TrackedObject `json:"objects"`
 }
 
@@ -60,6 +61,12 @@ type Attribution struct {
 	Conflicts   map[string]ConflictEntry `json:"conflicts"`
 }
 
+type lockStatCache struct {
+	modTimeNano int64
+	size        int64
+	summary     LockSummary
+}
+
 // Store persists workspace mappings and per-workspace sync states in DBX_PLUGIN_DATA_DIR.
 // States are cached in memory so large 30k-object repos (10–20 MB state JSON) stay instant.
 type Store struct {
@@ -67,6 +74,7 @@ type Store struct {
 	baseDir   string
 	cache     map[string]*WorkspaceState
 	attrCache map[string]*Attribution
+	lockCache map[string]lockStatCache
 }
 
 // NewStore creates a state store rooted at baseDir.
@@ -84,6 +92,7 @@ func NewStore(baseDir string) (*Store, error) {
 		baseDir:   baseDir,
 		cache:     map[string]*WorkspaceState{},
 		attrCache: map[string]*Attribution{},
+		lockCache: map[string]lockStatCache{},
 	}, nil
 }
 

@@ -6,6 +6,7 @@
     discoverSchemasForDatabases,
     invoke,
     normalizeDialect,
+    type LockfileSummary,
     type RemoteInfo,
     type TeamConfig,
     type WorkspaceMapping,
@@ -53,6 +54,10 @@
   let stripOwner = $state(true);
   let lineEnding = $state<"lf" | "crlf">("lf");
   let blockedBranchesText = $state("main, master, prod, production");
+  let lockfileEnabled = $state(true);
+  let lockSummary = $state<LockfileSummary | null>(null);
+  let repoConfigExists = $state(false);
+  let loadedConfigPath = "";
 
   // Clone & remote helper
   let cloneUrl = $state("");
@@ -103,7 +108,11 @@
       remotes = [];
       remoteName = "origin";
       remoteUrl = "";
-      void loadRepoConfig(workspace.repoPath, workspace.dialect);
+      lockfileEnabled = true;
+      lockSummary = null;
+      repoConfigExists = false;
+      loadedConfigPath = "";
+      void loadRepoConfig(workspace.repoPath, workspace.dialect, false);
     } else {
       draftWorkspaceId = `ws-${Date.now()}`;
       const first = connections[0];
@@ -130,6 +139,10 @@
       stripOwner = true;
       lineEnding = "lf";
       blockedBranchesText = "main, master, prod, production";
+      lockfileEnabled = true;
+      lockSummary = null;
+      repoConfigExists = false;
+      loadedConfigPath = "";
     }
   });
 
@@ -156,15 +169,22 @@
     return s;
   }
 
-  async function loadRepoConfig(path: string, dialect: string) {
+  async function loadRepoConfig(path: string, dialect: string, announce = false) {
     const cleaned = cleanPath(path);
     if (!cleaned) return;
     try {
-      const res = await invoke<{ config: TeamConfig; exists: boolean }>("dbsync/config/get", {
+      const res = await invoke<{
+        config: TeamConfig;
+        exists: boolean;
+        lockSummary?: LockfileSummary;
+      }>("dbsync/config/get", {
         repoPath: cleaned,
         dialect,
       });
       const cfg = res.config;
+      loadedConfigPath = cleaned;
+      repoConfigExists = Boolean(res.exists);
+      lockSummary = res.lockSummary || null;
       baseDir = cfg.baseDir || "";
       selectedDatabases = cfg.databases || [];
       selectedSchemas = cfg.schemas?.include || [];
@@ -175,11 +195,44 @@
       stripStorage = cfg.normalization?.stripStorage ?? true;
       stripOwner = cfg.normalization?.stripOwner ?? true;
       lineEnding = cfg.normalization?.lineEnding === "crlf" ? "crlf" : "lf";
+      lockfileEnabled = cfg.lockfile !== false;
       const guard = cfg.branchGuards?.[environment];
       blockedBranchesText = (guard?.blockedBranches || []).join(", ");
+      if (!defaultDatabase.trim() && res.lockSummary?.defaultDatabase) {
+        defaultDatabase = res.lockSummary.defaultDatabase;
+      }
+      if (announce) {
+        const parts: string[] = [];
+        if (res.exists) parts.push("Loaded team .dbsync.json");
+        if (res.lockSummary?.exists) {
+          parts.push(
+            `Found .dbsync.lock (${res.lockSummary.objectCount.toLocaleString()} objects — ready without initial sync!)`,
+          );
+        }
+        if (parts.length > 0) statusMsg = parts.join(" · ");
+      }
       await loadRemotes(cleaned);
     } catch (e) {
       errMsg = String(e);
+    }
+  }
+
+  async function handleExportLockfile() {
+    if (!workspace) return;
+    errMsg = "";
+    statusMsg = "";
+    busy = true;
+    try {
+      const res = await invoke<{ ok: boolean; summary: LockfileSummary }>("dbsync/lockfile/export", {
+        workspaceId: workspace.id,
+      });
+      lockSummary = res.summary || null;
+      statusMsg = `Exported ${(res.summary?.objectCount || 0).toLocaleString()} object(s) to .dbsync.lock (ready to stage & commit).`;
+      onGitChanged?.();
+    } catch (e) {
+      errMsg = String(e);
+    } finally {
+      busy = false;
     }
   }
 
@@ -299,7 +352,7 @@
         targetDir: target,
       });
       statusMsg = `Cloned ${cloneUrl.trim()} → ${target}`;
-      await loadRepoConfig(target, activeDialect);
+      await loadRepoConfig(target, activeDialect, true);
       onGitChanged?.();
     } catch (e) {
       errMsg = String(e);
@@ -394,56 +447,78 @@
         pollingSeconds: Math.max(15, Number(pollingSeconds) || 60),
         useDirectConn: false,
       };
-      const existing = await invoke<{ config: TeamConfig }>("dbsync/config/get", {
+      const existing = await invoke<{
+        config: TeamConfig;
+        exists: boolean;
+        lockSummary?: LockfileSummary;
+      }>("dbsync/config/get", {
         repoPath: ws.repoPath,
         dialect: ws.dialect,
       });
-      const guards = { ...(existing.config.branchGuards || {}) };
-      const blocked = blockedBranchesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (blocked.length > 0) {
-        guards[ws.environment.toLowerCase()] = { blockedBranches: blocked };
+      // Safety for New Workspace onboarding: if user pasted a cloned repo path and clicked Save
+      // directly without blurring the input first, preserve the existing team .dbsync.json instead
+      // of overwriting it with blank form defaults.
+      const preserveExistingTeamConfig =
+        !workspace && existing.exists && loadedConfigPath !== ws.repoPath;
+
+      if (!ws.defaultDatabase && existing.lockSummary?.defaultDatabase) {
+        ws.defaultDatabase = existing.lockSummary.defaultDatabase;
+      }
+
+      let cfg: TeamConfig;
+      if (preserveExistingTeamConfig) {
+        cfg = existing.config;
       } else {
-        delete guards[ws.environment.toLowerCase()];
-      }
-      const cleanedDbSchemas: Record<string, string[]> = {};
-      for (const [k, v] of Object.entries(selectedSchemasByDb)) {
-        if (k !== "(default)" && v.length > 0) {
-          cleanedDbSchemas[k] = v;
+        const guards = { ...(existing.config.branchGuards || {}) };
+        const blocked = blockedBranchesText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (blocked.length > 0) {
+          guards[ws.environment.toLowerCase()] = { blockedBranches: blocked };
+        } else {
+          delete guards[ws.environment.toLowerCase()];
         }
+        const cleanedDbSchemas: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(selectedSchemasByDb)) {
+          if (k !== "(default)" && v.length > 0) {
+            cleanedDbSchemas[k] = v;
+          }
+        }
+        cfg = {
+          ...existing.config,
+          version: 1,
+          dialect: ws.dialect,
+          baseDir: baseDir.trim() || undefined,
+          databases: selectedDatabases,
+          databaseSchemas: Object.keys(cleanedDbSchemas).length > 0 ? cleanedDbSchemas : undefined,
+          schemas: {
+            ...existing.config.schemas,
+            include: selectedSchemasByDb["(default)"]?.length ? selectedSchemasByDb["(default)"] : selectedSchemas,
+          },
+          objects: {
+            ...existing.config.objects,
+            types: selectedTypes,
+            excludePatterns: excludePatternsText
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          },
+          normalization: {
+            stripTablespace,
+            stripStorage,
+            stripOwner,
+            lineEnding,
+          },
+          branchGuards: guards,
+          lockfile: lockfileEnabled,
+        };
       }
-      const cfg: TeamConfig = {
-        ...existing.config,
-        version: 1,
-        dialect: ws.dialect,
-        baseDir: baseDir.trim() || undefined,
-        databases: selectedDatabases,
-        databaseSchemas: Object.keys(cleanedDbSchemas).length > 0 ? cleanedDbSchemas : undefined,
-        schemas: {
-          ...existing.config.schemas,
-          include: selectedSchemasByDb["(default)"]?.length ? selectedSchemasByDb["(default)"] : selectedSchemas,
-        },
-        objects: {
-          ...existing.config.objects,
-          types: selectedTypes,
-          excludePatterns: excludePatternsText
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-        normalization: {
-          stripTablespace,
-          stripStorage,
-          stripOwner,
-          lineEnding,
-        },
-        branchGuards: guards,
-      };
 
       await invoke("dbsync/workspaces/save", { ...ws });
-      await invoke("dbsync/config/save", { repoPath: ws.repoPath, config: cfg });
+      if (!preserveExistingTeamConfig) {
+        await invoke("dbsync/config/save", { repoPath: ws.repoPath, config: cfg });
+      }
       onSaved(ws, cfg);
       onClose();
     } catch (e) {
@@ -532,11 +607,30 @@
           <label class="field">
             <span class="label">Local Git Repository Path</span>
             <div class="inline">
-              <input class="input flex1" bind:value={repoPath} placeholder="D:/repos/my-db-schema" />
+              <input
+                class="input flex1"
+                bind:value={repoPath}
+                placeholder="D:/repos/my-db-schema"
+                onblur={() => {
+                  const cleaned = cleanPath(repoPath);
+                  if (cleaned && cleaned !== loadedConfigPath) {
+                    repoPath = cleaned;
+                    void loadRepoConfig(cleaned, activeDialect, !workspace);
+                  }
+                }}
+              />
               <button class="btn" type="button" disabled={busy} onclick={handleGitInit}>
                 git init
               </button>
             </div>
+            {#if !workspace && (repoConfigExists || lockSummary?.exists)}
+              <div class="repo-detect-hint">
+                {#if repoConfigExists}<span>✓ .dbsync.json loaded</span>{/if}
+                {#if lockSummary?.exists}
+                  <span>✓ .dbsync.lock ({lockSummary.objectCount.toLocaleString()} objs — skip initial sync)</span>
+                {/if}
+              </div>
+            {/if}
           </label>
 
           <div class="grid2">
@@ -611,6 +705,38 @@
                 {/each}
               </div>
             {/if}
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="lock-card">
+            <div class="lock-card-info">
+              <span class="label">Team Sync Lockfile (<code>.dbsync.lock</code>)</span>
+              <span class="lock-card-sub">
+                {#if lockSummary?.exists}
+                  Present in repo · {lockSummary.objectCount.toLocaleString()} object(s). Updated automatically on plugin Commit.
+                {:else}
+                  Not in repo yet. Lets teammates skip initial full sync after <code>git pull</code>.
+                {/if}
+              </span>
+            </div>
+            <div class="inline">
+              <label class={["chip", lockfileEnabled && "checked"]}>
+                <input type="checkbox" bind:checked={lockfileEnabled} /> Enabled
+              </label>
+              {#if workspace}
+                <button
+                  class="btn"
+                  type="button"
+                  disabled={busy}
+                  onclick={handleExportLockfile}
+                  title="Write full local sync state to .dbsync.lock (for existing repos or CLI git commits)"
+                >
+                  <Icon name="sync" size={12} />
+                  <span>{lockSummary?.exists ? "Sync .dbsync.lock" : "Generate .dbsync.lock"}</span>
+                </button>
+              {/if}
+            </div>
           </div>
         {:else if activeTab === "scope"}
           <div class="scope-bar">
@@ -1151,5 +1277,39 @@
   .unit {
     font-size: 11.5px;
     color: var(--fg-muted);
+  }
+  .repo-detect-hint {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--ok);
+    font-family: var(--font-mono);
+  }
+  .lock-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+    flex-wrap: wrap;
+  }
+  .lock-card-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .lock-card-sub {
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  .lock-card code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
   }
 </style>

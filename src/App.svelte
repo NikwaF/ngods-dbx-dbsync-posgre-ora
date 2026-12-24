@@ -7,6 +7,7 @@
   import SettingsModal from "./lib/SettingsModal.svelte";
   import WorkspacePicker from "./lib/WorkspacePicker.svelte";
   import {
+    chunkPathsByBytes,
     invoke,
     listConnections,
     runHostSync,
@@ -16,6 +17,7 @@
     type BranchInfo,
     type FileChange,
     type GitStatusResponse,
+    type LockfileSummary,
     type PendingDDLEvent,
     type RepoStatus,
     type SyncLogEntry,
@@ -38,6 +40,8 @@
     branchGuard: BranchGuardState | null;
     teamConfig: TeamConfig | null;
     lastSyncedLabel: string;
+    stateObjectCount: number;
+    lockfileInfo: { enabled: boolean; exists: boolean; objectCount: number } | null;
   }
   const workspaceCache = new Map<string, WorkspaceCacheEntry>();
 
@@ -47,6 +51,10 @@
   let syncProgress = $state("");
   let syncPercent = $state(0);
   let lastSyncedLabel = $state("Never synced");
+  let stateObjectCount = $state(0);
+  let lockfileInfo = $state<{ enabled: boolean; exists: boolean; objectCount: number } | null>(null);
+  let dismissedLockBannerWs = $state<Record<string, boolean>>({});
+  let lockGenerating = $state(false);
   let toastMsg = $state("");
   let toastKind = $state<"ok" | "err" | "warn">("ok");
   let logOpen = $state(false);
@@ -627,6 +635,11 @@
       branchGuard = cached.branchGuard;
       teamConfig = cached.teamConfig;
       lastSyncedLabel = cached.lastSyncedLabel;
+      stateObjectCount = cached.stateObjectCount;
+      lockfileInfo = cached.lockfileInfo;
+    } else {
+      stateObjectCount = 0;
+      lockfileInfo = null;
     }
 
     const [cfgRes, sumRes] = await Promise.all([
@@ -637,7 +650,14 @@
         showToast(String(e), "err");
         return null;
       }),
-      invoke<{ lastSyncedMs: number; objectCount: number }>("dbsync/state/summary", {
+      invoke<{
+        lastSyncedMs: number;
+        objectCount: number;
+        lockEnabled?: boolean;
+        lockExists?: boolean;
+        lockObjectCount?: number;
+        hydrated?: boolean;
+      }>("dbsync/state/summary", {
         workspaceId: id,
       }).catch(() => null),
       refreshGitStatus(Boolean(cached)),
@@ -646,9 +666,27 @@
     if (activeWorkspaceId !== id) return;
     if (cfgRes) teamConfig = cfgRes.config;
     if (sumRes) {
+      stateObjectCount = sumRes.objectCount || 0;
+      if (sumRes.lockEnabled !== undefined) {
+        lockfileInfo = {
+          enabled: sumRes.lockEnabled,
+          exists: Boolean(sumRes.lockExists),
+          objectCount: sumRes.lockObjectCount || 0,
+        };
+      }
       lastSyncedLabel = sumRes.lastSyncedMs
         ? `${new Date(sumRes.lastSyncedMs).toLocaleTimeString()} · ${sumRes.objectCount.toLocaleString()} objs`
-        : "Never synced";
+        : sumRes.objectCount > 0
+          ? `${sumRes.objectCount.toLocaleString()} objs (lockfile)`
+          : "Never synced";
+      if (sumRes.hydrated && sumRes.objectCount > 0) {
+        appendLog({
+          level: "ok",
+          scope: `${ws.name} · lockfile`,
+          message: `Hydrated ${sumRes.objectCount.toLocaleString()} object(s) from .dbsync.lock (ready without initial sync)`,
+        });
+        showToast(`Loaded ${sumRes.objectCount.toLocaleString()} objects from .dbsync.lock`);
+      }
     } else if (!cached) {
       lastSyncedLabel = "Never synced";
     }
@@ -661,7 +699,38 @@
       branchGuard,
       teamConfig,
       lastSyncedLabel,
+      stateObjectCount,
+      lockfileInfo,
     });
+  }
+
+  async function handleGenerateLockfile() {
+    if (!activeWorkspace || lockGenerating) return;
+    lockGenerating = true;
+    try {
+      const res = await invoke<{ ok: boolean; summary: LockfileSummary }>(
+        "dbsync/lockfile/export",
+        { workspaceId: activeWorkspace.id },
+        60000,
+      );
+      const count = res.summary?.objectCount || 0;
+      lockfileInfo = {
+        enabled: true,
+        exists: true,
+        objectCount: count,
+      };
+      appendLog({
+        level: "ok",
+        scope: `${activeWorkspace.name} · lockfile`,
+        message: `Generated .dbsync.lock (${count.toLocaleString()} objects) — ready to stage & commit`,
+      });
+      showToast(`Generated .dbsync.lock (${count.toLocaleString()} objects)`);
+      await refreshGitStatus(true);
+    } catch (e) {
+      showToast(`Generate .dbsync.lock failed: ${e}`, "err");
+    } finally {
+      lockGenerating = false;
+    }
   }
 
   let statusReqSeq = 0;
@@ -683,6 +752,24 @@
       if (req !== statusReqSeq || activeWorkspaceId !== ws.id) return;
       repoStatus = res.status;
       branchGuard = res.branchGuard || null;
+      if (res.lockfile) {
+        lockfileInfo = {
+          enabled: res.lockfile.enabled,
+          exists: res.lockfile.exists,
+          objectCount: res.lockfile.objectCount,
+        };
+        if (res.lockfile.hydrated) {
+          const cnt = res.lockfile.mergedCount || res.lockfile.objectCount;
+          stateObjectCount = res.lockfile.objectCount;
+          lastSyncedLabel = `${new Date().toLocaleTimeString()} · ${res.lockfile.objectCount.toLocaleString()} objs (lockfile)`;
+          appendLog({
+            level: "ok",
+            scope: `${ws.name} · lockfile`,
+            message: `Synced ${cnt.toLocaleString()} object update(s) from .dbsync.lock`,
+          });
+          showToast(`Synced ${cnt.toLocaleString()} object(s) from .dbsync.lock`);
+        }
+      }
       if (!userEditedCommit && res.suggestedCommit) {
         commitMessage = res.suggestedCommit;
       }
@@ -820,7 +907,7 @@
     enqueueGitOp("unstage", paths);
   }
 
-  // Bulk stage/unstage (for thousands of files, uses single-process pathspec or git add -A)
+  // Bulk stage/unstage (byte-chunked <=150 KB to stay well under DBX bridge limits; uses single-process pathspec or git add -A)
   async function bulkStage(paths: string[]) {
     if (!activeWorkspace) return;
     if (paths.length > 0 && paths.length <= 250) {
@@ -828,13 +915,26 @@
       return;
     }
     gitBusy = true;
-    gitBusyLabel = paths.length === 0 ? "Staging all files…" : `Staging ${paths.length.toLocaleString()} file(s)…`;
     try {
-      await invoke("dbsync/git/stage", { workspaceId: activeWorkspace.id, paths }, 120000);
+      if (paths.length === 0) {
+        gitBusyLabel = "Staging all files…";
+        await invoke("dbsync/git/stage", { workspaceId: activeWorkspace.id, paths: [] }, 150000);
+      } else {
+        const chunks = chunkPathsByBytes(paths, 150_000);
+        for (let i = 0; i < chunks.length; i++) {
+          gitBusyLabel =
+            chunks.length > 1
+              ? `Staging ${paths.length.toLocaleString()} file(s) (batch ${i + 1}/${chunks.length})…`
+              : `Staging ${paths.length.toLocaleString()} file(s)…`;
+          await invoke("dbsync/git/stage", { workspaceId: activeWorkspace.id, paths: chunks[i] }, 150000);
+        }
+      }
       await refreshGitStatus(true);
     } catch (e) {
       appendLog({ level: "err", scope: "git:stage", message: String(e) });
+      logOpen = true;
       showToast(String(e), "err");
+      await refreshGitStatus(true);
     } finally {
       gitBusy = false;
       gitBusyLabel = "";
@@ -848,13 +948,26 @@
       return;
     }
     gitBusy = true;
-    gitBusyLabel = paths.length === 0 ? "Unstaging all files…" : `Unstaging ${paths.length.toLocaleString()} file(s)…`;
     try {
-      await invoke("dbsync/git/unstage", { workspaceId: activeWorkspace.id, paths }, 120000);
+      if (paths.length === 0) {
+        gitBusyLabel = "Unstaging all files…";
+        await invoke("dbsync/git/unstage", { workspaceId: activeWorkspace.id, paths: [] }, 150000);
+      } else {
+        const chunks = chunkPathsByBytes(paths, 150_000);
+        for (let i = 0; i < chunks.length; i++) {
+          gitBusyLabel =
+            chunks.length > 1
+              ? `Unstaging ${paths.length.toLocaleString()} file(s) (batch ${i + 1}/${chunks.length})…`
+              : `Unstaging ${paths.length.toLocaleString()} file(s)…`;
+          await invoke("dbsync/git/unstage", { workspaceId: activeWorkspace.id, paths: chunks[i] }, 150000);
+        }
+      }
       await refreshGitStatus(true);
     } catch (e) {
       appendLog({ level: "err", scope: "git:unstage", message: String(e) });
+      logOpen = true;
       showToast(String(e), "err");
+      await refreshGitStatus(true);
     } finally {
       gitBusy = false;
       gitBusyLabel = "";
@@ -947,7 +1060,15 @@
         isCancelled: () => syncCancelRequested,
       });
       syncPercent = 100;
-      lastSyncedLabel = new Date().toLocaleTimeString();
+      const sumAfter = await invoke<{ lastSyncedMs: number; objectCount: number }>("dbsync/state/summary", {
+        workspaceId: activeWorkspace.id,
+      }).catch(() => null);
+      if (sumAfter) {
+        stateObjectCount = sumAfter.objectCount || 0;
+        lastSyncedLabel = `${new Date(sumAfter.lastSyncedMs || Date.now()).toLocaleTimeString()} · ${stateObjectCount.toLocaleString()} objs`;
+      } else {
+        lastSyncedLabel = new Date().toLocaleTimeString();
+      }
       const parts = [
         rep.added.length ? `+${rep.added.length}` : "",
         rep.updated.length ? `~${rep.updated.length}` : "",
@@ -1087,19 +1208,27 @@
         try {
           const tracked = unstaged.filter((c) => !c.untracked).map((c) => c.path);
           const untracked = unstaged.filter((c) => c.untracked).map((c) => c.path);
-          if (tracked.length > 0) {
-            await invoke("dbsync/git/discard", {
-              workspaceId: activeWorkspace!.id,
-              paths: tracked,
-              untracked: false,
-            });
+          for (const chunk of chunkPathsByBytes(tracked, 150_000)) {
+            await invoke(
+              "dbsync/git/discard",
+              {
+                workspaceId: activeWorkspace!.id,
+                paths: chunk,
+                untracked: false,
+              },
+              120000,
+            );
           }
-          if (untracked.length > 0) {
-            await invoke("dbsync/git/discard", {
-              workspaceId: activeWorkspace!.id,
-              paths: untracked,
-              untracked: true,
-            });
+          for (const chunk of chunkPathsByBytes(untracked, 150_000)) {
+            await invoke(
+              "dbsync/git/discard",
+              {
+                workspaceId: activeWorkspace!.id,
+                paths: chunk,
+                untracked: true,
+              },
+              120000,
+            );
           }
           const discardedSet = new Set(unstaged.map((c) => c.path));
           if (discardedSet.has(viewerPath)) {
@@ -1213,42 +1342,64 @@
       return;
     }
     gitBusy = true;
-    gitBusyLabel = pushAfter
-      ? `Committing & pushing ${repoStatus.staged.length.toLocaleString()} file(s)…`
-      : `Committing ${repoStatus.staged.length.toLocaleString()} file(s)…`;
+    gitBusyLabel = `Committing ${repoStatus.staged.length.toLocaleString()} file(s)…`;
     appendLog({
       level: "step",
       scope: pushAfter ? "git:commit+push" : "git:commit",
       message: `${pushAfter ? "Committing & pushing" : "Committing"} ${repoStatus.staged.length} staged file(s)…`,
     });
+    let committedOk = false;
     try {
-      const res = await invoke<{ commit?: string; push?: string }>(
+      // Always commit and push as two separate RPCs so commit & packfile upload timeouts never stack.
+      const res = await invoke<{ commit?: string; lockUpdated?: boolean }>(
         "dbsync/git/commit",
         {
           workspaceId: activeWorkspace.id,
           message: commitMessage,
-          push: pushAfter,
+          push: false,
           forceGuard,
         },
-        180000,
+        150000,
       );
+      committedOk = true;
       userEditedCommit = false;
       commitMessage = "";
       appendLog({
         level: "ok",
-        scope: pushAfter ? "git:commit+push" : "git:commit",
-        message: [res?.commit, res?.push].filter(Boolean).join(" | ") || "Done",
+        scope: "git:commit",
+        message: `${res?.commit || "Committed"}${res?.lockUpdated ? " (+ .dbsync.lock)" : ""}`,
       });
-      showToast(pushAfter ? "Committed and pushed!" : "Committed!");
+
+      if (pushAfter) {
+        gitBusyLabel = "Pushing to remote…";
+        const pushRes = await invoke<{ message?: string }>(
+          "dbsync/git/push",
+          {
+            workspaceId: activeWorkspace.id,
+            setUpstream: !repoStatus.upstream,
+            forceGuard,
+          },
+          240000,
+        );
+        appendLog({
+          level: "ok",
+          scope: "git:push",
+          message: pushRes?.message || "Pushed successfully",
+        });
+        showToast("Committed and pushed!");
+      } else {
+        showToast(res?.lockUpdated ? "Committed (+ .dbsync.lock)!" : "Committed!");
+      }
       await refreshGitStatus(true);
     } catch (e) {
+      const errLabel = committedOk ? `Committed, but push failed: ${e}` : String(e);
       appendLog({
         level: "err",
-        scope: pushAfter ? "git:commit+push" : "git:commit",
-        message: String(e),
+        scope: committedOk ? "git:push" : "git:commit",
+        message: errLabel,
       });
       logOpen = true;
-      showToast(String(e), "err");
+      showToast(errLabel, "err");
       await refreshGitStatus(true);
     } finally {
       gitBusy = false;
@@ -1359,7 +1510,7 @@
     activeWorkspaceId = ws.id;
     teamConfig = cfg;
     showToast(`Saved workspace "${ws.name}"`);
-    await refreshGitStatus(false);
+    await selectWorkspace(ws.id);
   }
 </script>
 
@@ -1617,6 +1768,36 @@
             Logs
           </button>
         {/if}
+      </div>
+    </div>
+  {/if}
+
+  <!-- Optional slim dismissible banner when repo has synced objects but no .dbsync.lock yet -->
+  {#if activeWorkspace && repoStatus.isRepo && lockfileInfo?.enabled && !lockfileInfo.exists && stateObjectCount > 0 && !dismissedLockBannerWs[activeWorkspace.id]}
+    <div class="lock-banner">
+      <span class="lock-banner-text">
+        <Icon name="database" size={12} />
+        <span>
+          No <code>.dbsync.lock</code> in repo yet — generate from {stateObjectCount.toLocaleString()} synced object(s) so teammates can skip initial sync after <code>git pull</code>.
+        </span>
+      </span>
+      <div class="lock-banner-actions">
+        <button
+          class="btn btn-xs btn-primary"
+          type="button"
+          disabled={lockGenerating || gitBusy}
+          onclick={handleGenerateLockfile}
+        >
+          {lockGenerating ? "Generating…" : "Generate .dbsync.lock"}
+        </button>
+        <button
+          class="btn btn-ghost btn-icon btn-xs"
+          type="button"
+          title="Dismiss"
+          onclick={() => (dismissedLockBannerWs = { ...dismissedLockBannerWs, [activeWorkspace!.id]: true })}
+        >
+          <Icon name="x" size={11} />
+        </button>
       </div>
     </div>
   {/if}
@@ -2433,6 +2614,35 @@
     cursor: pointer;
     padding: 0 2px;
     text-decoration: underline;
+  }
+
+  .lock-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 12px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+    font-size: 11.5px;
+    color: var(--fg);
+    flex-shrink: 0;
+  }
+  .lock-banner-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .lock-banner-text code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .lock-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
   }
 
   /* Empty / Welcome states */

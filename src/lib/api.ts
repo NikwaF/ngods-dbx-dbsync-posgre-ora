@@ -23,6 +23,15 @@ export interface TeamConfig {
     lineEnding: "lf" | "crlf";
   };
   branchGuards?: Record<string, { blockedBranches?: string[]; warnOnly?: boolean }>;
+  lockfile?: boolean;
+}
+
+export interface LockfileSummary {
+  exists: boolean;
+  objectCount: number;
+  dialect?: string;
+  defaultDatabase?: string;
+  fileHash?: string;
 }
 
 export interface WorkspaceMapping {
@@ -102,6 +111,13 @@ export interface GitStatusResponse {
   status: RepoStatus;
   branchGuard?: BranchGuardState;
   suggestedCommit?: string;
+  lockfile?: {
+    enabled: boolean;
+    exists: boolean;
+    objectCount: number;
+    hydrated?: boolean;
+    mergedCount?: number;
+  };
 }
 
 export interface BranchInfo {
@@ -216,6 +232,29 @@ export function invoke<T = unknown>(
   timeoutMs = 30000,
 ): Promise<T> {
   return window.dbxPlugin.invoke<T>(method, params, { timeoutMs });
+}
+
+/**
+ * Splits a list of relative file paths into byte-size-capped chunks (default 150 KB)
+ * so bulk Git RPCs (`stage`, `unstage`, `discard`) never exceed the DBX bridge size limit.
+ */
+export function chunkPathsByBytes(paths: string[], maxBytes = 150_000): string[][] {
+  if (paths.length === 0) return [];
+  const chunks: string[][] = [];
+  let cur: string[] = [];
+  let bytes = 0;
+  for (const p of paths) {
+    const est = p.length + 4;
+    if (cur.length > 0 && bytes + est > maxBytes) {
+      chunks.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(p);
+    bytes += est;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
 }
 
 export async function listConnections(): Promise<DbxConnectionSummary[]> {
