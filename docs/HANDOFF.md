@@ -4,11 +4,15 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.24`)
+## 1. Status Saat Ini (`v0.1.26`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.24-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.24` (Deploy Drift 100× Speedup & UX Overhaul — `66,4s` → `<1s`):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.26-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.26`:** Shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (plus hint di tooltip trigger).
+- **Sebelumnya di `v0.1.25` (fzf-style Searchable Workspace Picker):**
+  - `src/lib/WorkspacePicker.svelte`: menggantikan `<select>` native di topbar dengan dropdown searchable bergaya fzf (multi-token subsequence fuzzy match di `name`, `dialect`, `environment`, `defaultDatabase`, `repoPath`, highlight `<mark>`, badge `PG`/`ORA` & env, path repo di baris kedua, keyboard-first `↑↓` / `Ctrl+N`/`Ctrl+P` / `Enter` / `Esc`, click-outside close).
+  - `src/App.svelte`: integrasi `WorkspacePicker` + sinkronisasi `open` state dengan `Escape` dan branch popover.
+- **Sebelumnya di `v0.1.24` (Deploy Drift 100× Speedup & UX Overhaul — `66,4s` → `<1s`):**
   - **Root cause terukur di repo nyata (`38.170` objek):** `DetectDrift` sebelumnya membaca + menjalankan regex `NormalizeDDL` ke seluruh 38.170 file (`66.465 ms`), dan `dbsync/deploy/preview` memanggil ulang `DetectDrift` penuh setiap kali generate preview atau toggle checkbox!
   - **Fix Performa (`drift.go`, `preview.go`, `service.go`, `store.go`, `engine.go`, `main.go`):**
     - Simpan `GitBlobSHA1` di `TrackedObject` (distamp otomatis saat `Sync Now` + auto-backfill 1× di background untuk state legacy).
@@ -151,10 +155,11 @@ npx -y @dbx-app/plugin-cli package .
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.24` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.24-windows-x64.dbxp`, buka `↑ Deploy` pada repo 38k objek: scan pertama akan melakukan 1× auto-backfill `GitBlobSHA1` cepat (raw-hash skip + 16 worker), scan kedua dst. harus turun drastis ke **`<1 detik`**, dan centang/batal centang preview instan **`<50 ms`**!
+1. **Uji Nyata `v0.1.26` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.26-windows-x64.dbxp`, coba shortcut **`Ctrl+Shift+O`** untuk toggle switcher workspace bergaya fzf di topbar (ketik multi-token mis. `pg oti prod`, navigasi `↑↓`/`Ctrl+N`/`Ctrl+P`/`Enter`/`Esc`).
+   - Lanjutkan uji `↑ Deploy` (fitur `v0.1.24`) pada repo 38k objek: scan pertama akan melakukan 1× auto-backfill `GitBlobSHA1` cepat (raw-hash skip + 16 worker), scan kedua dst. harus turun drastis ke **`<1 detik`**, dan centang/batal centang preview instan **`<50 ms`**!
    - Coba klik baris objek di DeployModal (auto-jump & highlight blok SQL + `Copy item SQL`), pindah tab `Item Diff`, preset `Safe`, checkbox per fase deploy, dan `↑↓`/`Space`.
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.24` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.26` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

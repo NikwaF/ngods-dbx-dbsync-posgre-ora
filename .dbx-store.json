@@ -3,7 +3,7 @@
   "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "v0.1.24: Deploy Drift 100x speed & UX overhaul — Git-accelerated O(1) drift scan (ls-files --stage + TrackedObject.GitBlobSHA1 with 1x auto-backfill, ~66s -> <1s on 38k objects), cached sidecar drift for instant <50ms preview + batched git cat-file HEAD table diffs, deploy-order phase grouping with per-group checkboxes, Safe/Replaceable quick-select, default deleted-off safety, click-to-jump & highlight SQL sections with Copy item SQL, Item Diff tab, per-item warning badges, and non-destructive rescan.",
+  "releaseNotes": "v0.1.26: Add Ctrl+Shift+O global shortcut to toggle the fzf-style Workspace Picker.",
   "tags": [
     "git",
     "schema",

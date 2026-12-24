@@ -5,6 +5,7 @@
   import FuzzyFinder from "./lib/FuzzyFinder.svelte";
   import Icon from "./lib/Icon.svelte";
   import SettingsModal from "./lib/SettingsModal.svelte";
+  import WorkspacePicker from "./lib/WorkspacePicker.svelte";
   import {
     invoke,
     listConnections,
@@ -169,7 +170,8 @@
   let selectedKeys = $state<Record<string, boolean>>({});
   let lastClickedKey = $state("");
 
-  // Branch popover
+  // Workspace picker & branch popover
+  let wsPickerOpen = $state(false);
   let branchMenuOpen = $state(false);
   let branches = $state<BranchInfo>({ current: "", local: [], remote: [] });
   let branchFilter = $state("");
@@ -414,6 +416,15 @@
   // Global keyboard-first shortcuts
   $effect(() => {
     function onKeydown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        if (fuzzyOpen || deployOpen || settingsOpen || confirmState.open) return;
+        if (workspaces.length > 0) {
+          wsPickerOpen = !wsPickerOpen;
+          if (wsPickerOpen) branchMenuOpen = false;
+        }
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "p")) {
         e.preventDefault();
         if (activeWorkspace) fuzzyOpen = true;
@@ -422,7 +433,9 @@
       if (fuzzyOpen || deployOpen || settingsOpen || confirmState.open) return;
 
       if (e.key === "Escape") {
-        if (branchMenuOpen) {
+        if (wsPickerOpen) {
+          wsPickerOpen = false;
+        } else if (branchMenuOpen) {
           branchMenuOpen = false;
         } else if (Object.keys(selectedKeys).length > 1) {
           selectedKeys = cursorKey ? { [cursorKey]: true } : {};
@@ -1281,6 +1294,7 @@
 
   async function openBranchMenu() {
     if (!activeWorkspace) return;
+    wsPickerOpen = false;
     branchMenuOpen = !branchMenuOpen;
     if (branchMenuOpen) {
       try {
@@ -1355,17 +1369,16 @@
     <div class="topbar-left">
       {#if workspaces.length > 0}
         <div class="ws-picker">
-          <Icon name="database" size={13} class="ws-icon" />
-          <select
-            class="select ws-select"
-            aria-label="Active workspace"
-            value={activeWorkspaceId}
-            onchange={(e) => selectWorkspace(e.currentTarget.value)}
-          >
-            {#each workspaces as ws (ws.id)}
-              <option value={ws.id}>{ws.name} · {ws.dialect} ({ws.environment})</option>
-            {/each}
-          </select>
+          <WorkspacePicker
+            {workspaces}
+            activeId={activeWorkspaceId}
+            open={wsPickerOpen}
+            onOpenChange={(next) => {
+              wsPickerOpen = next;
+              if (next) branchMenuOpen = false;
+            }}
+            onSelect={(id) => void selectWorkspace(id)}
+          />
           <button
             class="btn btn-ghost btn-icon"
             type="button"
@@ -2193,10 +2206,6 @@
     align-items: center;
     gap: 4px;
     min-width: 0;
-  }
-  .ws-select {
-    max-width: 230px;
-    font-weight: 500;
   }
   .brand-fallback {
     display: inline-flex;
