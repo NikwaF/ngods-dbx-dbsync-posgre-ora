@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.27"
+	pluginVersion = "0.1.28"
 )
 
 type plugin struct {

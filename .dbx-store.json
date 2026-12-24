@@ -3,7 +3,7 @@
   "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "v0.1.27: Portable team sync lockfile (.dbsync.lock) so teammates skip initial full sync after git pull (commit-synced partial updates, auto-hydrate & smart-merge preserving uncommitted edits, Settings onboarding auto-load fix), plus Git large-repo reliability fixes (byte-chunked stage/unstage/discard, split Commit & Push RPCs, fast Push without full git status).",
+  "releaseNotes": "v0.1.28: Prevent accidental .dbsync.json edits — SettingsModal now only writes .dbsync.json when shared team config fields actually change (editing local workspace name, DBX connection, polling, or environment tag never touches .dbsync.json or branchGuards).",
   "tags": [
     "git",
     "schema",

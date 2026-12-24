@@ -21,7 +21,7 @@ Plugin resmi **DBX** (`https://dbxio.com` / `t8y2/dbx`) untuk sinkronisasi objek
 | **Git Flow & Auth** | System `git` CLI (mewarisi SSH key, Git Credential Manager, `~/.gitconfig`), `init` / `clone` / existing repo, staging selektif, lazy diff, commit & push, branch switcher + Fetch/Pull, **Branch-Env Guard** |
 | **Commit Message** | Rule-based Conventional Commits otomatis + tombol opsional **AI Summarize** via `host.ai` |
 | **Akses DB & Kredensial** | Utamakan **DBX Host API (`host.data:read`)** tanpa password mentah; helper native OS Keyring cross-platform (`advapi32.dll` Windows, `security -i` macOS Keychain, `secret-tool` Linux libsecret) sudah siap untuk Direct Driver Fallback (lihat bagian Roadmap/Deferred) |
-| **Split Config** | Shared team config di `.dbsync.json` (committed ke Git) + mapping lokal & state cache di `DBX_PLUGIN_DATA_DIR` (tidak pernah di-commit) |
+| **Split Config & Lockfile** | Shared team config di `.dbsync.json` + portable baseline di `.dbsync.lock` (TSV terurut 1 baris/objek, aktif default, commit-synced, auto-hydrate & smart-merge untuk shared DB) · mapping lokal & cache di `DBX_PLUGIN_DATA_DIR` (tidak pernah di-commit) |
 | **Tech Stack** | **Go Sidecar** (`dbx-plugin-sdk` Go, stdlib minimal deps) + **Svelte 5 / TypeScript / Vite** |
 | **Performa & Pencarian** | Streaming chunk `<=180 KB`, auto-pagination `LIMIT 5000 OFFSET`, 8-worker parallel disk write, in-memory state cache, capped UI changes list (`250`), dan **Fuzzy Finder (`Ctrl+K`/`Ctrl+P`)** in-memory (<20ms @ 10k objek) + parallel SQL text search |
 
@@ -40,13 +40,16 @@ DBX Desktop (Host)
 │   ├── host.ai                 → opsional generate commit message (konfirmasi user)
 │   └── host.storage / events   → komunikasi UI ↔ sidecar (stdio-jsonl)
 └── Plugin Workbench Tab (Svelte 5 + Vite)
-    ├── App.svelte              → Source Control UI + Branch Switcher + Verbose Sync Log Drawer
-    ├── api.ts                  → Orchestrator queryData, pagination, byte-chunk streaming
-    ├── FuzzyFinder.svelte      → Ctrl+K/Ctrl+P object fuzzy index + parallel SQL content search
-    ├── DiffViewer.svelte       → Lazy-loaded unified SQL diff & file preview
-    ├── DeployModal.svelte      → Fase 4 Git → DB drift detection, SQL migration preview, Branch-Env Guard & export
-    ├── SettingsModal.svelte    → Workspace & .dbsync.json editor + per-DB schema discovery
-    └── ConfirmDialog.svelte    → Dialog in-page (pengganti window.confirm/alert yang diblok sandbox)
+    ├── App.svelte              → Source Control UI + Branch Switcher + Lock Banner + Opt-in Sync Log Drawer
+    ├── WorkspacePicker.svelte  → fzf-style searchable workspace switcher (Ctrl+Shift+O)
+    ├── api.ts                  → Orchestrator queryData, pagination, byte-chunk streaming & Git path chunking
+    ├── FuzzyFinder.svelte      → Ctrl+K/Ctrl+P object fuzzy index + type chips + parallel SQL search & live preview
+    ├── DiffViewer.svelte       → Virtualized Unified/Side-by-Side SQL diff & hunk nav
+    ├── DeployModal.svelte      → Fase 4 Git → DB drift (deploy-order phases), SQL highlight, Item Diff & export
+    ├── SettingsModal.svelte    → 3-tab editor (Repository & Git + .dbsync.lock, DB Scope, Sync & Guards)
+    ├── ConfirmDialog.svelte    → Dialog in-page (pengganti window.confirm/alert yang diblok sandbox)
+    ├── Icon.svelte / theme.css → Uniform SVG icon set & theme-aware Light/Dark DBX tokens
+    └── pathUtils.ts / sqlHighlight.ts → Name-first path parser (incl. LOCK/CFG) & SQL tokenizer
 ```
 
 ### Kontrak Manifest & Permissions (`manifest.json`)
@@ -65,9 +68,10 @@ DBX Desktop (Host)
 | Method | Fungsi |
 | :--- | :--- |
 | `dbsync/ping` | Cek kesehatan sidecar, versi, `dataDir`, jumlah workspace |
-| `dbsync/workspaces/list` / `save` / `delete` | CRUD mapping lokal di `DBX_PLUGIN_DATA_DIR/workspaces.json` (otomatis strip kutip path) |
-| `dbsync/config/get` / `save` | Baca/tulis `<repo>/.dbsync.json` atomik |
-| `dbsync/state/summary` | Kembalikan `lastSyncedMs` & `objectCount` dari state cache |
+| `dbsync/workspaces/list` / `save` / `delete` | CRUD mapping lokal di `DBX_PLUGIN_DATA_DIR/workspaces.json` (otomatis strip kutip path, auto-hydrate dari `.dbsync.lock` saat state kosong, clear `driftCache` saat delete) |
+| `dbsync/config/get` / `save` | Baca/tulis `<repo>/.dbsync.json` atomik (+ return `lockSummary` saat `get`) |
+| `dbsync/state/summary` | Kembalikan `lastSyncedMs`, `objectCount`, serta status `lockEnabled`/`lockExists`/`lockObjectCount`/`hydrated` (auto-hydrate bila state kosong) |
+| `dbsync/lockfile/export` | Tulis seluruh tracked objects dari state lokal ke `<repo>/.dbsync.lock` secara atomik (untuk repo eksisting / commit via CLI) |
 | `dbsync/plan/discovery` | Query daftar database (PG) & schema |
 | `dbsync/plan/fingerprints` | Query `ALL_OBJECTS.LAST_DDL_TIME` (Oracle) / per-type MD5 hashes (PG) |
 | `dbsync/fp/begin` / `push` / `diff` | Stream chunk `<=180 KB` fingerprint server-side, hitung delta & catat `seenBuf` |
@@ -79,7 +83,7 @@ DBX Desktop (Host)
 | `dbsync/tables/begin` / `push` / `flush` | Stream chunk `<=180 KB` untuk kolom/constraint/comment PG & Oracle lalu rakit & tulis paralel |
 | `dbsync/apply/snapshot` | Parse, normalisasi, hash SHA-256, stamp fingerprint dari `fpBuf`, tulis paralel file berubah saja |
 | `dbsync/fuzzy/search` / `content` | Fuzzy search in-memory multi-token + parallel scan isi `.sql` |
-| `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `discardExternal` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + Changeset Attribution (`My Changeset` vs `External DB Updates` + `EXT+` + `Conflict`) + `Branch-Env Guard` + timeout repo besar (`120s`–`180s`) |
+| `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `discardExternal` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + Changeset Attribution (`My Changeset` vs `External DB Updates` + `EXT+` + `Conflict`) + `Branch-Env Guard` + commit-synced `.dbsync.lock` + smart-merge lockfile di `status` + fast `Push()` + timeout repo besar (`120s`–`180s`) |
 | `dbsync/deploy/drift` | Deteksi drift arah balik (lokal Git vs state DB) paralel 8-worker: `modified`, `added`, `deleted` |
 | `dbsync/deploy/preview` | Generate script migrasi SQL terurut dependensi (`CREATE OR REPLACE`, diff kolom `ALTER TABLE` vs `git HEAD`, terminator `/` Oracle, `BEGIN/COMMIT` PG, safe commented `DROP` default, Branch-Env Guard) |
 | `dbsync/deploy/export` | Simpan script migrasi ke `<repo>/migrations/<YYYYMMDD_HHMMSS>_<slug>.sql` secara atomik |
@@ -120,11 +124,13 @@ DBX Desktop (Host)
   "branchGuards": {
     "dev": { "blockedBranches": ["main", "master", "prod", "production"] },
     "staging": { "blockedBranches": ["prod", "production"] }
-  }
+  },
+  "lockfile": true
 }
 ```
 
 - `databaseSchemas[db]` meng-override `schemas.include` untuk database tersebut sehingga dua DB dengan nama schema sama (misal `public` atau `ora_fdw_oti`) dapat dipilih secara independen dan disimpan ke `<db>/<schema>/...` tanpa tabrakan.
+- `lockfile` default `true` (bila field dihilangkan tetap dianggap aktif); lihat panduan tim di [TEAM_GUIDE.md](file:///D:/ngods/dbsync-dbx/docs/TEAM_GUIDE.md).
 
 ---
 
@@ -137,13 +143,14 @@ DBX Desktop (Host)
 5. **Oracle incremental** — `ALL_OBJECTS.LAST_DDL_TIME` fingerprinting sebelum fetch + bulk `ALL_SOURCE` (hindari N+1 `DBMS_METADATA.GET_DDL()`).
 6. **Parallel file writer (8 goroutines)** + cache `os.MkdirAll` + skip tulis jika hash SHA-256 cocok.
 7. **In-memory state cache (`state.Store.cache`)** — state `14.5 MB` (29.637 objek) tidak di-parse ulang dari disk di setiap chunk.
-8. **UI anti-lag** — lazy `git diff`, render `CHANGES`/`STAGED` dibatasi `250` item pertama (+ tombol filter / `Stage All`), dan fuzzy search in-memory (~20ms pada 10k item).
+8. **UI anti-lag** — lazy `git diff`, virtual scrolling penuh di `CHANGES`/`STAGED` & `FuzzyFinder`, optimistic stage/unstage queue, byte-chunked Git RPC (`<=150 KB`), dan fuzzy search in-memory (~20ms pada 10k item).
+9. **O(1) Git-accelerated attribution & drift** — `GitBlobSHA1` di `ExternalEntry` dan `TrackedObject` dibanding langsung via `git ls-files --stage -z` (~440ms untuk 38k file) + cache `DriftReport` di memori sidecar (`deploy/preview` `<50ms`).
 
 ---
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.27`)
+### Selesai (`v0.1.0` → `v0.1.28`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -159,7 +166,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.27`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.28`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -191,6 +198,7 @@ DBX Desktop (Host)
   - `v0.1.25`: **fzf-style Searchable Workspace Picker (`src/lib/WorkspacePicker.svelte`, `src/App.svelte`)**: ganti `<select>` bawaan di topbar dengan popover searchable multi-token fuzzy match (`name`, `dialect`, `environment`, `defaultDatabase`, `repoPath`), highlight `<mark>`, badge `PG`/`ORA` & env, path repo di baris kedua, navigasi keyboard (`↑↓`, `Ctrl+N`/`Ctrl+P`, `Enter`, `Esc`), dan click-outside close.
   - `v0.1.26`: Tambah shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (beserta hint di tooltip trigger).
   - `v0.1.27`: **Portable Team Lockfile (`.dbsync.lock`) & Git Large-Repo Reliability Fixes**: TSV terurut 1 baris/objek (`internal/state/lockfile.go`), aktif default (`lockfile: true`), commit-synced khusus file `.sql` yang di-stage, auto-hydrate & smart-merge setelah `git pull` (mempertahankan state lokal file dirty), tombol `Generate / Sync .dbsync.lock` di Settings + banner dismissible, fix bug onboarding `SettingsModal` New Workspace (auto-load `.dbsync.json` & deteksi `.dbsync.lock`), serta fix byte-chunking `bulkStage`/`bulkUnstage`/`discard`, split RPC `Commit & Push`, dan fast `Push()` tanpa full `git status`.
+  - `v0.1.28`: **Guard `.dbsync.json` pada `SettingsModal`**: bandingkan snapshot canonical field team config + `blockedBranchesDirty` sebelum memanggil `dbsync/config/save`, sehingga perubahan lokal (nama workspace, koneksi DBX, polling, environment tag) tidak pernah menyentuh `.dbsync.json` atau menimpa `branchGuards[env]`.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.
@@ -219,6 +227,6 @@ DBX Desktop (Host)
    - Untuk eksekusi `2-Way Deploy`, tetap wajib konfirmasi in-page eksplisit + Branch-Env Guard.
 
 ### Roadmap Berikutnya (Opsional)
-1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.27` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
+1. **Rilis Publik ke `t8y2/dbx-store`:** Publish tag GitHub Release `v0.1.28` → workflow menghasilkan unsigned `.dbxp` + `release-candidates.json` → ajukan 1 PR kandidat ke `t8y2/dbx-store:main`.
 2. **Direct Driver Fallback (Deferred):** Implementasikan spesifikasi di atas bila background polling saat tab tertutup dibutuhkan.
 3. **Peningkatan Diff Struktural Tabel Fase 4:** Deteksi rename kolom/constraint/index otomatis dan diff `ALTER SEQUENCE` / `ALTER TABLE` constraint.

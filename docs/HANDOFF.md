@@ -1,14 +1,15 @@
 # Session Handoff — `dbsync-dbx` (`io.ngods.dbsync`)
 
-Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan konteks. Baca [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md) untuk detail arsitektur & roadmap lengkap.
+Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan konteks. Baca [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md) untuk detail arsitektur & roadmap lengkap, dan [TEAM_GUIDE.md](file:///D:/ngods/dbsync-dbx/docs/TEAM_GUIDE.md) untuk panduan onboarding tim (`.dbsync.lock`).
 
 ---
 
-## 1. Status Saat Ini (`v0.1.27`)
+## 1. Status Saat Ini (`v0.1.28`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.27-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.27` (Shared `.dbsync.lock` Skip Initial Sync + Fix Git Stage/Commit/Push Repo Besar):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.28-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.28`:** `SettingsModal.svelte` hanya menulis `.dbsync.json` saat field team config benar-benar berubah (snapshot comparison + guard `blockedBranchesDirty`), sehingga ubah nama workspace / koneksi DBX / polling / environment tag tidak pernah mengotori `.dbsync.json` atau menimpa `branchGuards[env]`.
+- **Sebelumnya di `v0.1.27` (Shared `.dbsync.lock` Skip Initial Sync + Fix Git Stage/Commit/Push Repo Besar):**
   - **Portable Team Lockfile (`.dbsync.lock`):** Format TSV terurut 1 baris/objek (`backend/internal/state/lockfile.go`) tanpa `connectionId`/`workspaceId`/path lokal, aktif default (`"lockfile": true` di `.dbsync.json`), commit-synced otomatis saat Commit di plugin (hanya update entry file `.sql` yang di-stage), auto-hydrate saat dev baru clone (**0 initial sync** → Fuzzy Finder, Deploy Drift, & delta `Sync Now` langsung aktif), dan smart-merge saat `.dbsync.lock` berubah setelah `git pull`/checkout (mempertahankan state lokal file dirty/uncommitted).
   - **UI & Onboarding Fix:** Tombol `Generate / Sync .dbsync.lock` di `SettingsModal` + banner tipis opsional (dismissible) jika repo punya state lokal tapi belum punya `.dbsync.lock`, badge `LOCK`/`CFG` di `pathUtils.ts`, dan fix bug `SettingsModal` New Workspace agar auto-load `.dbsync.json` + deteksi `.dbsync.lock` saat path repo diisi (mencegah `.dbsync.json` tim ketimpa kosong).
   - **Fix 3 Bug Git Repo Besar:** Byte-chunking `<=150 KB` di `bulkStage`/`bulkUnstage`/`confirmDiscardBatch` + timeout `discard` 120s (`chunkPathsByBytes`), pisah `Commit & Push` menjadi 2 RPC berurutan (`commit` → `push`), dan optimasi `git.Service.Push()` memakai `CurrentBranch` + cek `@{u}` (~20ms, tidak lagi memanggil full `git status -uall` 30s).
@@ -97,18 +98,16 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 3. Data Uji Nyata yang Sudah Berjalan
+## 3. Data Uji Nyata Saat Ini
 
-1. **PostgreSQL — `D:\ngods\db\172.31.93.221_mcgdata`**
-   - Remote: `git@gitea1.indomaret.lan:niko/172.31.93.221_mcgdata_oti.git` (`master` → `origin/master`)
-   - Workspace: `ws-1797911141493` (`postgres · dev`, `defaultDatabase: "mcgdata"`)
-   - State: `states\ws-1797911141493.json` (compact JSON, MD5 fingerprint aktif)
-   - Isi: **~29.637 file `.sql`** (`mcgdata` + `oti`)
-2. **Oracle 11g — `D:\ngods\db\oracle-db168-mcgdata`**
-   - Remote: `git@gitea1.indomaret.lan:niko/oracle-db168-mcgdata.git` (`master` → `origin/master`)
-   - Workspace: `ws-1797919153541` (`oracle · prod`, `defaultDatabase: "mcgdata"`) — duplikat `ws-1797919436194` & key stale `mcgpri.*` sudah dibersihkan
-   - State: `states\ws-1797919153541.json` (**16.756** objek, semua ber-fingerprint)
-   - Isi: `10.632` tables, `3.382` indexes, `1.156` views, `700` functions, `664` sequences, `90` packages, `80` package bodies, `39` procedures, `13` matviews
+1. **PostgreSQL — `D:\ngods\db\pg-172.31.93.221-mcgdata`**
+   - Workspace: `ws-1798022073804` (`postgres · prod`, `defaultDatabase: "mcgdata"`)
+   - State: `states\ws-1798022073804.json` (~13,3 MB)
+2. **PostgreSQL — `D:\ngods\db\pg-172.31.93.221-oti`**
+   - Workspace: `ws-1798064719538` (`postgres · prod`, `defaultDatabase: "mcgdata"`)
+   - State: `states\ws-1798064719538.json` (~7,2 MB)
+
+*(Workspace lama `ws-1797911141493` `172.31.93.221_mcgdata` & `ws-1797919153541` `oracle-db168-mcgdata` sudah dihapus; hasil uji Oracle 11g 16.756 objek tetap tercatat di bagian 1 / `PLAN.md`.)*
 
 ---
 
@@ -127,9 +126,13 @@ if ($t -ne 0) { exit $t }
 
 # Package Windows .dbxp -> dist/io.ngods.dbsync-<version>-windows-x64.dbxp
 npx -y @dbx-app/plugin-cli package .
+
+# Simpan HANYA rilisan .dbxp terbaru di Git (hapus yang lama dari tracking Git)
+git rm -q dist/io.ngods.dbsync-<prev-version>-windows-x64.dbxp
+git add -f dist/io.ngods.dbsync-<version>-windows-x64.dbxp
 ```
 
-> Saat menaikkan versi, update **keduanya**: `manifest.json` (`"version"`) dan `backend/main.go` (`pluginVersion`).
+> Saat menaikkan versi, update **keduanya**: `manifest.json` (`"version"`) dan `backend/main.go` (`pluginVersion`), lalu pastikan **hanya `.dbxp` terbaru** yang di-track di `dist/`.
 
 ---
 
@@ -147,23 +150,24 @@ npx -y @dbx-app/plugin-cli package .
    - `obs.Database` dari DBX Oracle mengirim SID/service (`mcgpri`) yang bisa berbeda dari `ws.DefaultDatabase` (`mcgdata`) → normalisasi ke `ws.DefaultDatabase` untuk Oracle agar key state konsisten.
 6. **PowerShell 5.1 JSON trap:** Jangan pakai `Set-Content -Encoding UTF8` (menambah BOM `\ufeff`). `store.go` dan `config.go` sudah auto-strip BOM, dan untuk edit JSON dari shell lebih aman pakai Node (`fs.writeFileSync`).
 7. **Modal drag-select trap:** `SettingsModal.svelte` menonaktifkan penutupan via klik backdrop agar tidak tertutup saat drag-select / copy-paste; `ConfirmDialog` & `FuzzyFinder` memakai guard `backdropMouseDown`.
-8. **Git timeouts untuk repo besar:** `Stage`/`Unstage` `120s`, `Commit` `120s` (UI `180s`), `Push` `180s`, dan semua error/output Git tercatat di Verbose Sync Log Drawer.
+8. **Git timeouts & chunking untuk repo besar:** `bulkStage`/`bulkUnstage`/`discard` di-chunk `<=150 KB` per RPC (`chunkPathsByBytes`), `Stage`/`Unstage`/`Discard` timeout `120s` (UI `150s`/`120s`), `Commit & Push` dipisah jadi 2 RPC berurutan (`Commit` `120s`/UI `150s`, `Push` `180s`/UI `240s` via fast `CurrentBranch` + `@{u}`), dan semua error/output Git tercatat di Sync Log Drawer.
 9. **Escaping `%` di Go `fmt.Sprintf`:** Di query SQL dengan `LIKE 'SYS_C%%'`, selalu gunakan `%%`.
 10. **Byte-size truncation pagination trap (DBX `host.data:read`):** DBX bisa mengembalikan `< maxRows` (mis. `977` dari `5000` pada `pg_routines`) dengan `truncated: true`. **Jangan pernah** pakai `offset = (page - 1) * PAGE_SIZE` — selalu gunakan cursor aktual `offset += rows.length`, dan terapkan `LIMIT pageSize` di page 1 untuk query PG berbiaya tinggi seperti `pg_get_functiondef`.
 11. **Overload filename collision trap:** Jangan memotong signature PG panjang tanpa suffix hash (bisa menimpa overload berbeda dan memicu false-positive `EXT+`), dan selalu hitung jumlah key unik routine lintas chunk (`st.Objects` + `fpBuf`).
 12. **Large-repo Git index lock trap:** Jangan pernah loop `git add`/`reset`/`checkout` per batch `100` path atau loop `git show :path` per file di Windows NTFS (~38k file). Gunakan `--pathspec-from-file=- --pathspec-file-nul` (1 proses) untuk operasi index.
 13. **`git cat-file --batch` vs `git ls-files --stage -z`:** Di Windows NTFS, membaca/mendekompresi `8.505` blob via `git cat-file --batch` makan **`126 detik`** (> timeout `60s`), sedangkan `git ls-files --stage -z` untuk seluruh `38.163` file cuma **`439 ms`**. Selalu simpan `GitBlobSHA1` di `ExternalEntry` dan bandingkan OID via `ls-files --stage -z`!
 14. **Windows `git gc --auto` pipe hang trap:** Commit besar (`> 6.700` loose objects) memicu background `git gc --auto` yang mewarisi stdout/stderr pipe pada `exec.Command`, sehingga Go sidecar hang sampai timeout `120s` walau commit selesai `< 1s`. Selalu jalankan `commit`/`pull`/`fetch` dengan `-c gc.auto=0` (dan `commit -q`).
+15. **Onboarding New Workspace `.dbsync.json` overwrite trap:** Di `SettingsModal` mode *New Workspace*, selalu auto-load `.dbsync.json` saat `repoPath` di-blur (dan guard `preserveExistingTeamConfig` di `handleSave`) agar config tim tidak tertimpa default kosong saat dev baru clone repo.
+16. **Partial lockfile trap:** `SyncLockFileForStaged` tidak boleh membuat `.dbsync.lock` parsial pada repo eksisting (`hasHEAD == true`) yang belum punya `.dbsync.lock` — wajib lewat `Generate .dbsync.lock` (`dbsync/lockfile/export`) terlebih dulu agar tidak menjadi lockfile 1 baris yang menyesatkan.
 
 ---
 
 ## 6. Start Here (Langkah Rekomendasi Berikutnya)
 
-1. **Uji Nyata `v0.1.27` di DBX Desktop:**
-   - Install `dist\io.ngods.dbsync-0.1.27-windows-x64.dbxp`, buka repo eksisting (`pg-172.31.93.221-mcgdata` / `pg-172.31.93.221-oti`), klik **`Generate .dbsync.lock`** di banner atau Settings → stage & commit `.dbsync.lock` (+ `.dbsync.json` jika belum) → push ke Gitea.
-   - Uji dev baru (atau workspace baru ke hasil `git clone`): paste folder repo di New Workspace → pastikan `.dbsync.json` & `.dbsync.lock` auto-terdeteksi, klik Save → **Fuzzy Finder**, **Deploy Drift**, dan delta **`Sync Now`** langsung jalan tanpa initial full sync.
-   - Uji `Ctrl+Shift+O` untuk Workspace Picker, dan uji stage/commit/push massal.
+1. **Uji Nyata `v0.1.28` di DBX Desktop:**
+   - Install `dist\io.ngods.dbsync-0.1.28-windows-x64.dbxp`, buka repo eksisting (`pg-172.31.93.221-mcgdata` / `pg-172.31.93.221-oti`), pastikan `Settings → Save` saat ubah field lokal tidak memunculkan `M .dbsync.json`.
+   - Pastikan `.dbsync.json` (`"lockfile": true`) & `.dbsync.lock` ter-commit di repo DB (untuk dev baru clone tanpa initial sync).
 2. **Publikasi ke `t8y2/dbx-store`:**
-   - Buat GitHub Release tag `v0.1.27` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
+   - Buat GitHub Release tag `v0.1.28` → reusable workflow `plugin-release.yml` otomatis build unsigned `.dbxp` & `release-candidates.json` → buka 1 PR kandidat ke `t8y2/dbx-store:main` (signing Ed25519 resmi dilakukan CI `dbx-store` setelah review).
 3. **Direct Driver Fallback (Ditunda / Deferred):**
    - Sengaja di-skip saat ini. Spesifikasi desain lengkap (`pgx/v5`, pure-Go `go-ora/v2`, reuse `QueryStep`/`DialectPlanner`, dan penyimpanan DSN di `internal/creds` cross-platform OS keyring) sudah terdokumentasi di [PLAN.md](file:///D:/ngods/dbsync-dbx/docs/PLAN.md#ditunda-deferred--spesifikasi-desain-direct-driver-fallback).

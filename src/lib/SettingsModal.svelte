@@ -58,6 +58,49 @@
   let lockSummary = $state<LockfileSummary | null>(null);
   let repoConfigExists = $state(false);
   let loadedConfigPath = "";
+  let loadedTeamConfig: TeamConfig | null = null;
+  let initialTeamSnapshot = "";
+  let blockedBranchesDirty = false;
+
+  function sortUnique(list: string[]): string[] {
+    return Array.from(new Set(list.map((s) => s.trim()).filter(Boolean))).sort();
+  }
+
+  function buildTeamSnapshot(parts: {
+    dialect: string;
+    baseDir: string;
+    databases: string[];
+    databaseSchemas: Record<string, string[]>;
+    schemasInclude: string[];
+    types: string[];
+    excludePatterns: string[];
+    stripTablespace: boolean;
+    stripStorage: boolean;
+    stripOwner: boolean;
+    lineEnding: string;
+    lockfileEnabled: boolean;
+  }): string {
+    const dbSchemasNorm: Record<string, string[]> = {};
+    for (const k of Object.keys(parts.databaseSchemas).sort()) {
+      if (k === "(default)") continue;
+      const vals = sortUnique(parts.databaseSchemas[k] || []);
+      if (vals.length > 0) dbSchemasNorm[k] = vals;
+    }
+    return JSON.stringify({
+      dialect: parts.dialect,
+      baseDir: parts.baseDir.trim(),
+      databases: sortUnique(parts.databases),
+      databaseSchemas: dbSchemasNorm,
+      schemasInclude: sortUnique(parts.schemasInclude),
+      types: sortUnique(parts.types),
+      excludePatterns: sortUnique(parts.excludePatterns),
+      stripTablespace: parts.stripTablespace,
+      stripStorage: parts.stripStorage,
+      stripOwner: parts.stripOwner,
+      lineEnding: parts.lineEnding,
+      lockfileEnabled: parts.lockfileEnabled,
+    });
+  }
 
   // Clone & remote helper
   let cloneUrl = $state("");
@@ -112,6 +155,9 @@
       lockSummary = null;
       repoConfigExists = false;
       loadedConfigPath = "";
+      loadedTeamConfig = null;
+      initialTeamSnapshot = "";
+      blockedBranchesDirty = false;
       void loadRepoConfig(workspace.repoPath, workspace.dialect, false);
     } else {
       draftWorkspaceId = `ws-${Date.now()}`;
@@ -143,6 +189,9 @@
       lockSummary = null;
       repoConfigExists = false;
       loadedConfigPath = "";
+      loadedTeamConfig = null;
+      initialTeamSnapshot = "";
+      blockedBranchesDirty = false;
     }
   });
 
@@ -183,6 +232,7 @@
       });
       const cfg = res.config;
       loadedConfigPath = cleaned;
+      loadedTeamConfig = cfg;
       repoConfigExists = Boolean(res.exists);
       lockSummary = res.lockSummary || null;
       baseDir = cfg.baseDir || "";
@@ -196,8 +246,25 @@
       stripOwner = cfg.normalization?.stripOwner ?? true;
       lineEnding = cfg.normalization?.lineEnding === "crlf" ? "crlf" : "lf";
       lockfileEnabled = cfg.lockfile !== false;
-      const guard = cfg.branchGuards?.[environment];
+      const guard = cfg.branchGuards?.[environment.toLowerCase()];
       blockedBranchesText = (guard?.blockedBranches || []).join(", ");
+      blockedBranchesDirty = false;
+      initialTeamSnapshot = buildTeamSnapshot({
+        dialect: cfg.dialect,
+        baseDir,
+        databases: selectedDatabases,
+        databaseSchemas: selectedSchemasByDb,
+        schemasInclude: selectedSchemasByDb["(default)"]?.length
+          ? selectedSchemasByDb["(default)"]
+          : selectedSchemas,
+        types: selectedTypes,
+        excludePatterns: excludePatternsText.split(","),
+        stripTablespace,
+        stripStorage,
+        stripOwner,
+        lineEnding,
+        lockfileEnabled,
+      });
       if (!defaultDatabase.trim() && res.lockSummary?.defaultDatabase) {
         defaultDatabase = res.lockSummary.defaultDatabase;
       }
@@ -465,19 +532,50 @@
         ws.defaultDatabase = existing.lockSummary.defaultDatabase;
       }
 
+      const nextSchemasInclude = selectedSchemasByDb["(default)"]?.length
+        ? selectedSchemasByDb["(default)"]
+        : selectedSchemas;
+      const nextTeamSnapshot = buildTeamSnapshot({
+        dialect: ws.dialect,
+        baseDir,
+        databases: selectedDatabases,
+        databaseSchemas: selectedSchemasByDb,
+        schemasInclude: nextSchemasInclude,
+        types: selectedTypes,
+        excludePatterns: excludePatternsText.split(","),
+        stripTablespace,
+        stripStorage,
+        stripOwner,
+        lineEnding,
+        lockfileEnabled,
+      });
+
+      // Only write .dbsync.json when creating it for the first time OR when a shared team-config
+      // field actually changed. Saving local-only settings (workspace name, DBX connection, polling,
+      // environment tag) never touches .dbsync.json and prevents accidental commits by non-maintainers.
+      const teamConfigUnchanged =
+        existing.exists &&
+        loadedConfigPath === ws.repoPath &&
+        nextTeamSnapshot === initialTeamSnapshot &&
+        !blockedBranchesDirty;
+
       let cfg: TeamConfig;
-      if (preserveExistingTeamConfig) {
+      let shouldSaveTeamConfig = true;
+      if (preserveExistingTeamConfig || teamConfigUnchanged) {
         cfg = existing.config;
+        shouldSaveTeamConfig = false;
       } else {
         const guards = { ...(existing.config.branchGuards || {}) };
-        const blocked = blockedBranchesText
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (blocked.length > 0) {
-          guards[ws.environment.toLowerCase()] = { blockedBranches: blocked };
-        } else {
-          delete guards[ws.environment.toLowerCase()];
+        if (blockedBranchesDirty || !existing.exists) {
+          const blocked = blockedBranchesText
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (blocked.length > 0) {
+            guards[ws.environment.toLowerCase()] = { blockedBranches: blocked };
+          } else {
+            delete guards[ws.environment.toLowerCase()];
+          }
         }
         const cleanedDbSchemas: Record<string, string[]> = {};
         for (const [k, v] of Object.entries(selectedSchemasByDb)) {
@@ -494,7 +592,7 @@
           databaseSchemas: Object.keys(cleanedDbSchemas).length > 0 ? cleanedDbSchemas : undefined,
           schemas: {
             ...existing.config.schemas,
-            include: selectedSchemasByDb["(default)"]?.length ? selectedSchemasByDb["(default)"] : selectedSchemas,
+            include: nextSchemasInclude,
           },
           objects: {
             ...existing.config.objects,
@@ -516,7 +614,7 @@
       }
 
       await invoke("dbsync/workspaces/save", { ...ws });
-      if (!preserveExistingTeamConfig) {
+      if (shouldSaveTeamConfig) {
         await invoke("dbsync/config/save", { repoPath: ws.repoPath, config: cfg });
       }
       onSaved(ws, cfg);
@@ -926,7 +1024,16 @@
           <div class="grid2">
             <label class="field">
               <span class="label">Environment Tag</span>
-              <select class="select" bind:value={environment}>
+              <select
+                class="select"
+                bind:value={environment}
+                onchange={() => {
+                  if (!blockedBranchesDirty && loadedTeamConfig) {
+                    const guard = loadedTeamConfig.branchGuards?.[environment.toLowerCase()];
+                    blockedBranchesText = (guard?.blockedBranches || []).join(", ");
+                  }
+                }}
+              >
                 <option value="dev">dev</option>
                 <option value="staging">staging</option>
                 <option value="prod">prod</option>
@@ -937,6 +1044,7 @@
               <input
                 class="input"
                 bind:value={blockedBranchesText}
+                oninput={() => (blockedBranchesDirty = true)}
                 placeholder="main, master, prod, production"
               />
             </label>
