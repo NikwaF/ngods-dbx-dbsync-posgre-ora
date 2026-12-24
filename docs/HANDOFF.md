@@ -4,11 +4,19 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.28`)
+## 1. Status Saat Ini (`v0.1.29`)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.28-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.28`:** `SettingsModal.svelte` hanya menulis `.dbsync.json` saat field team config benar-benar berubah (snapshot comparison + guard `blockedBranchesDirty`), sehingga ubah nama workspace / koneksi DBX / polling / environment tag tidak pernah mengotori `.dbsync.json` atau menimpa `branchGuards[env]`.
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.29-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.29` (Fix Oracle Incremental Sync Loop, Chunk Truncation, `BIN$%`, & `TYPE BODY`):**
+  - **Root cause terukur di Oracle `MCGDATA` (`2.091.495` baris `ALL_SOURCE`):** `ora_all_source` 1-query terpotong di `MAX_PAGES = 200` di tengah `PROCEDURE` (`3.907`/`6.836` proc, `0` trigger, `0` type → `3.735` objek hilang) sehingga tiap `Sync Now` melampaui threshold `> 2000` dan fallback full sync terus-menerus; selain itu `applyPayloadChunked` 180 KB membelah `ora_all_source` di tengah object sehingga `49` package body & `483` procedure tertimpa hanya separuh belakangnya.
+  - **Fix (`oracle.go`, `engine.go`, `main.go`, `api.ts`):**
+    - Oracle tidak lagi fallback `useFull = true` di `dbsync/fp/diff` — `OraclePlanner.BuildCatalogPlan` mem-batch `ALL_SOURCE` per `(OWNER, TYPE, NAME IN (...))` (`15` untuk `PACKAGE BODY`, `60` untuk tipe lain) dan menentukan selective vs full-schema secara independen per tipe metadata (`oraTableFullThreshold = 1000`, `oraMetadataFullThreshold = 500`).
+    - Tambah `dbsync/stream/begin|push|flush` (`streamBuf` di `Engine`) dan arahkan `ora_all_source` + `ora_indexes` (`MULTI_ROW_OBJECT_STEPS`, termasuk di `runTargetedSync`) ke streaming buffer sehingga objek besar tidak pernah terbelah di batas chunk 180 KB.
+    - Tambah filter `AND NAME NOT LIKE 'BIN$%'` di `ora_all_source`.
+    - Gabungkan Oracle `TYPE` + `TYPE BODY` menjadi 1 fingerprint (`BODY_FP` scalar subquery pada baris `TYPE`) dan 1 file `types/<NAME>.sql`.
+    - Regression test baru: `TestOracleSelectiveBatchingTypeBodyAndStreamBuffer`.
+- **Sebelumnya di `v0.1.28`:** `SettingsModal.svelte` hanya menulis `.dbsync.json` saat field team config benar-benar berubah (snapshot comparison + guard `blockedBranchesDirty`), sehingga ubah nama workspace / koneksi DBX / polling / environment tag tidak pernah mengotori `.dbsync.json` atau menimpa `branchGuards[env]`.
 - **Sebelumnya di `v0.1.27` (Shared `.dbsync.lock` Skip Initial Sync + Fix Git Stage/Commit/Push Repo Besar):**
   - **Portable Team Lockfile (`.dbsync.lock`):** Format TSV terurut 1 baris/objek (`backend/internal/state/lockfile.go`) tanpa `connectionId`/`workspaceId`/path lokal, aktif default (`"lockfile": true` di `.dbsync.json`), commit-synced otomatis saat Commit di plugin (hanya update entry file `.sql` yang di-stage), auto-hydrate saat dev baru clone (**0 initial sync** → Fuzzy Finder, Deploy Drift, & delta `Sync Now` langsung aktif), dan smart-merge saat `.dbsync.lock` berubah setelah `git pull`/checkout (mempertahankan state lokal file dirty/uncommitted).
   - **UI & Onboarding Fix:** Tombol `Generate / Sync .dbsync.lock` di `SettingsModal` + banner tipis opsional (dismissible) jika repo punya state lokal tapi belum punya `.dbsync.lock`, badge `LOCK`/`CFG` di `pathUtils.ts`, dan fix bug `SettingsModal` New Workspace agar auto-load `.dbsync.json` + deteksi `.dbsync.lock` saat path repo diisi (mencegah `.dbsync.json` tim ketimpa kosong).

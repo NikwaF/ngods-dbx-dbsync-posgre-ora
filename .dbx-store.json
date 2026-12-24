@@ -3,7 +3,7 @@
   "description": "Sync PostgreSQL and Oracle 11g+ database schema objects (tables, views, materialized views, indexes, triggers, procedures, functions, packages, sequences, types) to a local Git repository with realtime DDL detection, VS Code-style staging, diff viewer, 2-way drift deploy preview, Branch-Env Guard, and instant fuzzy search.",
   "icon": "assets/plugin.svg",
   "license": "Apache-2.0",
-  "releaseNotes": "v0.1.28: Prevent accidental .dbsync.json edits — SettingsModal now only writes .dbsync.json when shared team config fields actually change (editing local workspace name, DBX connection, polling, or environment tag never touches .dbsync.json or branchGuards).",
+  "releaseNotes": "v0.1.29: Fix Oracle incremental Sync Now infinite full-sync loop & chunk truncation — batch ALL_SOURCE by (OWNER, TYPE, NAME IN (...)) (15 for PACKAGE BODY, 60 for others) with per-type metadata thresholds so millions of PL/SQL source lines never hit MAX_PAGES=200 or trigger full table re-fetches; stream multi-row steps (ora_all_source, ora_indexes) through a Go sidecar buffer so large package bodies and procedures are never split/overwritten at 180 KB chunk boundaries; exclude BIN$% recycle-bin objects from ALL_SOURCE; and fold Oracle TYPE + TYPE BODY cleanly into one combined fingerprint & file.",
   "tags": [
     "git",
     "schema",

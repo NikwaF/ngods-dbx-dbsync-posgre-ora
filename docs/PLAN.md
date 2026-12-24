@@ -81,6 +81,7 @@ DBX Desktop (Host)
 | `dbsync/observation/parse` | Parse event `onHostEvent` UI dengan Go DDL parser, dedup `obs.ID`, & `resolveDefaultSchema` |
 | `dbsync/apply/begin` / `finalize` | Buka/tutup sesi rekonsiliasi & jalankan Safe Delete Guard (+ Mass-Delete Sanity Guard) + flush state 1× |
 | `dbsync/tables/begin` / `push` / `flush` | Stream chunk `<=180 KB` untuk kolom/constraint/comment PG & Oracle lalu rakit & tulis paralel |
+| `dbsync/stream/begin` / `push` / `flush` | Stream chunk `<=180 KB` untuk step multi-baris per objek (`ora_all_source`, `ora_indexes`) agar objek besar (package body/procedure/index multi-kolom) tidak terbelah di batas chunk |
 | `dbsync/apply/snapshot` | Parse, normalisasi, hash SHA-256, stamp fingerprint dari `fpBuf`, tulis paralel file berubah saja |
 | `dbsync/fuzzy/search` / `content` | Fuzzy search in-memory multi-token + parallel scan isi `.sql` |
 | `dbsync/git/status` / `diff` / `stage` / `unstage` / `discard` / `discardExternal` / `commit` / `push` / `pull` / `fetch` / `branches` / `checkout` / `init` / `clone` / `remotes` / `remote/set` / `remote/remove` | Operasi Git via system `git` CLI + Changeset Attribution (`My Changeset` vs `External DB Updates` + `EXT+` + `Conflict`) + `Branch-Env Guard` + commit-synced `.dbsync.lock` + smart-merge lockfile di `status` + fast `Push()` + timeout repo besar (`120s`–`180s`) |
@@ -150,7 +151,7 @@ DBX Desktop (Host)
 
 ## 6. Status Fase & Roadmap
 
-### Selesai (`v0.1.0` → `v0.1.28`)
+### Selesai (`v0.1.0` → `v0.1.29`)
 - [x] **Fase 0:** Verifikasi Host API DBX `0.6.83-beta`, `@dbx-app/plugin-cli v0.1.11`, Go `1.27.5`, validasi schema `manifest.json`, scaffold Go + Svelte 5.
 - [x] **Fase 1:** Core Go engine (`config`, `ddl`, `state`, `fuzzy`, `sync`, `creds`), unit test 6/6 package PASS.
 - [x] **Fase 2:** Git CLI service + Svelte 5 Workbench UI (Source Control, Branch Switcher, Manage Remote, Diff Viewer, Fuzzy Finder, Settings Modal, Confirm Dialog, Verbose Sync Log Drawer).
@@ -166,7 +167,7 @@ DBX Desktop (Host)
   - OS Keyring cross-platform (`keyring_windows.go`, `keyring_darwin.go` via `security -i`, `keyring_linux.go` via `secret-tool` stdin, fallback `keyring_other.go` untuk platform lain) + `keyring_test.go`.
   - `.github/workflows/ci.yml` (test matrix Ubuntu/Windows/macOS + cross-compile `windows/amd64`, `linux/amd64`, `darwin/amd64`, `darwin/arm64` + `svelte-check`/`vite build`).
   - `.github/workflows/plugin-release.yml` menggunakan reusable workflow resmi `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@plugin-cli-v0.1.11` (menghasilkan unsigned `.dbxp` & `.artifact.json`; signing Ed25519 resmi dilakukan oleh CI `t8y2/dbx-store` setelah review).
-  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.28`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
+  - `.dbx-store.json` diperbarui dengan `releaseNotes` `v0.1.29`, `tags`, serta lokalisasi `id-ID` dan `zh-CN`.
 - [x] Riwayat perbaikan utama:
   - `v0.1.0`–`v0.1.5`: `menus.group = "navigation"`, multi-DB `databaseSchemas`, Verbose Sync Log Drawer, chunked apply `<=180 KB`, streaming table buffer, auto-pagination, in-memory state cache, BOM auto-strip.
   - `v0.1.6`: `skipStateSave` selama chunk streaming (flush 1× di `finalize`), UI & backend **Manage Git Remote (`origin`)**, `Push (-u)`, realtime logging.
@@ -199,6 +200,7 @@ DBX Desktop (Host)
   - `v0.1.26`: Tambah shortcut global **`Ctrl+Shift+O`** untuk toggle `WorkspacePicker` (beserta hint di tooltip trigger).
   - `v0.1.27`: **Portable Team Lockfile (`.dbsync.lock`) & Git Large-Repo Reliability Fixes**: TSV terurut 1 baris/objek (`internal/state/lockfile.go`), aktif default (`lockfile: true`), commit-synced khusus file `.sql` yang di-stage, auto-hydrate & smart-merge setelah `git pull` (mempertahankan state lokal file dirty), tombol `Generate / Sync .dbsync.lock` di Settings + banner dismissible, fix bug onboarding `SettingsModal` New Workspace (auto-load `.dbsync.json` & deteksi `.dbsync.lock`), serta fix byte-chunking `bulkStage`/`bulkUnstage`/`discard`, split RPC `Commit & Push`, dan fast `Push()` tanpa full `git status`.
   - `v0.1.28`: **Guard `.dbsync.json` pada `SettingsModal`**: bandingkan snapshot canonical field team config + `blockedBranchesDirty` sebelum memanggil `dbsync/config/save`, sehingga perubahan lokal (nama workspace, koneksi DBX, polling, environment tag) tidak pernah menyentuh `.dbsync.json` atau menimpa `branchGuards[env]`.
+  - `v0.1.29`: **Fix Oracle Incremental Sync Loop & Chunk Truncation**: pecah `ora_all_source` per `(OWNER, TYPE, NAME IN (...))` (`15` untuk `PACKAGE BODY`, `60` untuk tipe source lain) dan gunakan threshold per-tipe pada `OraclePlanner.BuildCatalogPlan` tanpa fallback full-catalog lintas tipe (cegah loop `MAX_PAGES=200` pada `ALL_SOURCE` >1 juta baris); tambah `dbsync/stream/begin|push|flush` di Go sidecar untuk `ora_all_source` & `ora_indexes` (cegah file `package_bodies`/`procedures` terpotong di batas chunk 180 KB); filter `NAME NOT LIKE 'BIN$%'` di `ora_all_source`; dan gabungkan Oracle `TYPE` + `TYPE BODY` ke 1 fingerprint (`BODY_FP`) & 1 file `types/<NAME>.sql`.
 
 ### Ditunda (Deferred) — Spesifikasi Desain Direct Driver Fallback
 > **Status:** Sengaja **di-skip sementara** atas keputusan tim; arsitektur & helper OS keyring sudah disiapkan agar dapat ditambahkan kapan saja tanpa mengubah interface utama.

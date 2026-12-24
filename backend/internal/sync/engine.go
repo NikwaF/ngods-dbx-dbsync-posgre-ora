@@ -47,9 +47,10 @@ type Engine struct {
 	fuzzyMu   sync.RWMutex
 	indexes   map[string]*fuzzy.Index
 	seenMu    sync.Mutex
-	seenBuf   map[string]map[string]struct{}                // key: workspaceID + "\x00" + database
-	tableBuf  map[string]*tableBuffer                       // key: workspaceID + "\x00" + database
-	fpBuf     map[string]map[string]ddl.ObjectFingerprint   // key: workspaceID + "\x00" + database -> objKey:fingerprint (preserves original case)
+	seenBuf   map[string]map[string]struct{}              // key: workspaceID + "\x00" + database
+	tableBuf  map[string]*tableBuffer                     // key: workspaceID + "\x00" + database
+	streamBuf map[string]*tableBuffer                     // key: workspaceID + "\x00" + database (multi-row steps like ora_all_source / ora_indexes)
+	fpBuf     map[string]map[string]ddl.ObjectFingerprint // key: workspaceID + "\x00" + database -> objKey:fingerprint (preserves original case)
 	dirtyMu   sync.Mutex
 	dirty     map[string]bool // workspaces with unsaved in-memory state mutations
 	attrDirty map[string]bool // workspaces with unsaved in-memory attribution mutations
@@ -62,6 +63,7 @@ func NewEngine(store *state.Store, onFlush func(workspaceID string, pending []Pe
 		indexes:   map[string]*fuzzy.Index{},
 		seenBuf:   map[string]map[string]struct{}{},
 		tableBuf:  map[string]*tableBuffer{},
+		streamBuf: map[string]*tableBuffer{},
 		fpBuf:     map[string]map[string]ddl.ObjectFingerprint{},
 		dirty:     map[string]bool{},
 		attrDirty: map[string]bool{},
@@ -140,6 +142,49 @@ func (e *Engine) TakeTableBuffer(workspaceID, database string) ([]QueryResult, b
 	e.seenMu.Lock()
 	buf := e.tableBuf[k]
 	delete(e.tableBuf, k)
+	e.seenMu.Unlock()
+	if buf == nil {
+		return nil, true
+	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	return buf.results, buf.complete
+}
+
+// ResetStreamBuffer clears buffered multi-row step chunks (e.g. ora_all_source, ora_indexes)
+// so objects spanning multiple 180 KB RPC chunks are reassembled whole before disk write.
+func (e *Engine) ResetStreamBuffer(workspaceID, database string) {
+	k := seenBufKey(workspaceID, database)
+	e.seenMu.Lock()
+	e.streamBuf[k] = &tableBuffer{complete: true}
+	e.seenMu.Unlock()
+}
+
+// PushStreamChunk appends a chunk of rows for a multi-row query step (e.g. ora_all_source, ora_indexes).
+func (e *Engine) PushStreamChunk(workspaceID, database string, res QueryResult) {
+	k := seenBufKey(workspaceID, database)
+	e.seenMu.Lock()
+	buf := e.streamBuf[k]
+	if buf == nil {
+		buf = &tableBuffer{complete: true}
+		e.streamBuf[k] = buf
+	}
+	e.seenMu.Unlock()
+
+	buf.mu.Lock()
+	if res.Truncated {
+		buf.complete = false
+	}
+	buf.results = append(buf.results, res)
+	buf.mu.Unlock()
+}
+
+// TakeStreamBuffer returns and clears all buffered chunks for the current multi-row step.
+func (e *Engine) TakeStreamBuffer(workspaceID, database string) ([]QueryResult, bool) {
+	k := seenBufKey(workspaceID, database)
+	e.seenMu.Lock()
+	buf := e.streamBuf[k]
+	delete(e.streamBuf, k)
 	e.seenMu.Unlock()
 	if buf == nil {
 		return nil, true

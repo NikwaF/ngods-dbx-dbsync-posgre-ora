@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.28"
+	pluginVersion = "0.1.29"
 )
 
 type plugin struct {
@@ -392,10 +392,12 @@ func (p *plugin) Handle(
 				"steps":          []dbsync.QueryStep{},
 			}, nil
 		}
-		// If many objects changed (e.g. initial sync or >2000 objects), fall back to batched
-		// full catalog queries. Smaller deltas (<=2000) use chunked selective IN-lists so
-		// e.g. 865 changed tables don't trigger a full 200k-column table dump.
-		useFull := len(changedRefs) > 2000
+		// For PostgreSQL, small/medium deltas (<=2000) use chunked selective IN-lists,
+		// while larger deltas (>2000, e.g. initial sync) fall back to batched full catalog queries.
+		// For Oracle, OraclePlanner.BuildCatalogPlan decides per object type (and ALWAYS batches
+		// ALL_SOURCE by (OWNER, TYPE, NAME IN (...)) so huge schemas with >1M source lines never
+		// hit MAX_PAGES=200 or trigger full table re-fetches when only routines/triggers changed).
+		useFull := cfg.Dialect != config.DialectOracle && len(changedRefs) > 2000
 		var steps []dbsync.QueryStep
 		if !useFull {
 			steps = planner.BuildCatalogPlan(cfg, req.Database, schemas, changedRefs)
@@ -582,7 +584,65 @@ func (p *plugin) Handle(
 		}
 		p.engine.BeginSession(req.WorkspaceID, req.Database)
 		p.engine.ResetTableBuffer(req.WorkspaceID, req.Database)
+		p.engine.ResetStreamBuffer(req.WorkspaceID, req.Database)
 		return map[string]any{"ok": true}, nil
+
+	case "dbsync/stream/begin":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+			Database    string `json:"database"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		p.engine.ResetStreamBuffer(req.WorkspaceID, req.Database)
+		return map[string]any{"ok": true}, nil
+
+	case "dbsync/stream/push":
+		var req struct {
+			WorkspaceID string             `json:"workspaceId"`
+			Database    string             `json:"database"`
+			Result      dbsync.QueryResult `json:"result"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId and result are required")
+		}
+		p.engine.PushStreamChunk(req.WorkspaceID, req.Database, req.Result)
+		return map[string]any{"ok": true, "rows": len(req.Result.Rows)}, nil
+
+	case "dbsync/stream/flush":
+		var req struct {
+			WorkspaceID      string `json:"workspaceId"`
+			Database         string `json:"database"`
+			Origin           string `json:"origin"`
+			SkipIndexRebuild bool   `json:"skipIndexRebuild"`
+			SkipStateSave    bool   `json:"skipStateSave"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId is required")
+		}
+		ws, cfg, planner, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		results, _ := p.engine.TakeStreamBuffer(req.WorkspaceID, req.Database)
+		if len(results) == 0 {
+			return &dbsync.SyncReport{
+				WorkspaceID: req.WorkspaceID,
+				Added:       []string{},
+				Updated:     []string{},
+				Deleted:     []string{},
+			}, nil
+		}
+		objs, complete, err := planner.ParseObjects(cfg, req.Database, results)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		report, err := p.engine.ApplySnapshotWithOrigin(ws, cfg, objs, false, complete, req.Origin, req.SkipIndexRebuild, req.SkipStateSave)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		return report, nil
 
 	case "dbsync/tables/begin":
 		var req struct {

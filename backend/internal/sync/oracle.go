@@ -31,6 +31,19 @@ func (o *OraclePlanner) ListSchemasQuery(database string) QueryStep {
 	}
 }
 
+const (
+	// Selective Oracle catalog batching limits:
+	// - ALL_SOURCE is ALWAYS batched by (OWNER, TYPE, NAME IN (...)) when changedRefs are known
+	//   so schemas with millions of PL/SQL source lines never hit MAX_PAGES=200 or O(N^2) ROWNUM scans.
+	// - Metadata types fall back to a per-type full-schema query only when that specific type
+	//   exceeds its threshold (e.g. initial sync), never forcing unrelated types to re-fetch.
+	oraSourceBatchSize       = 60
+	oraPackageBodyBatchSize  = 15
+	oraMetadataBatchSize     = 150
+	oraTableFullThreshold    = 1000
+	oraMetadataFullThreshold = 500
+)
+
 func (o *OraclePlanner) BuildFingerprintQuery(cfg config.TeamConfig, database string, schemas []string) *QueryStep {
 	if len(schemas) == 0 {
 		return nil
@@ -48,7 +61,15 @@ func (o *OraclePlanner) BuildFingerprintQuery(cfg config.TeamConfig, database st
 		ID:       "ora_fingerprints",
 		Purpose:  "fingerprints",
 		Database: database,
-		SQL: fmt.Sprintf(`SELECT OWNER, OBJECT_TYPE, OBJECT_NAME, TO_CHAR(LAST_DDL_TIME, 'YYYY-MM-DD"T"HH24:MI:SS'), TIMESTAMP, STATUS
+		SQL: fmt.Sprintf(`SELECT o.OWNER, o.OBJECT_TYPE, o.OBJECT_NAME,
+       TO_CHAR(o.LAST_DDL_TIME, 'YYYY-MM-DD"T"HH24:MI:SS'),
+       o.TIMESTAMP,
+       o.STATUS,
+       CASE WHEN o.OBJECT_TYPE = 'TYPE' THEN
+         (SELECT TO_CHAR(tb.LAST_DDL_TIME, 'YYYY-MM-DD"T"HH24:MI:SS') || '|' || tb.TIMESTAMP || '|' || tb.STATUS
+          FROM ALL_OBJECTS tb
+          WHERE tb.OWNER = o.OWNER AND tb.OBJECT_TYPE = 'TYPE BODY' AND tb.OBJECT_NAME = o.OBJECT_NAME AND ROWNUM = 1)
+       ELSE NULL END AS BODY_FP
 FROM ALL_OBJECTS o
 WHERE o.OWNER IN (%s)
   AND o.OBJECT_TYPE IN (%s)
@@ -74,9 +95,14 @@ func (o *OraclePlanner) ParseFingerprints(database string, result QueryResult) (
 		lastDDL := cellString(row, 3)
 		ts := cellString(row, 4)
 		status := cellString(row, 5)
+		bodyFP := cellString(row, 6)
 		objType := mapOracleType(oraType)
 		if objType == "" {
 			continue
+		}
+		fp := lastDDL + "|" + ts + "|" + status
+		if bodyFP != "" {
+			fp += "||" + bodyFP
 		}
 		out = append(out, ddl.ObjectFingerprint{
 			Ref: ddl.ObjectRef{
@@ -85,10 +111,40 @@ func (o *OraclePlanner) ParseFingerprints(database string, result QueryResult) (
 				Type:     objType,
 				Name:     name,
 			},
-			Fingerprint: lastDDL + "|" + ts + "|" + status,
+			Fingerprint: fp,
 		})
 	}
 	return out, nil
+}
+
+func groupOracleRefsByOwner(refs []ddl.ObjectRef) (owners []string, byOwner map[string][]string) {
+	byOwnerSet := map[string]map[string]struct{}{}
+	for _, ref := range refs {
+		if ref.Schema == "" || ref.Name == "" {
+			continue
+		}
+		set := byOwnerSet[ref.Schema]
+		if set == nil {
+			set = map[string]struct{}{}
+			byOwnerSet[ref.Schema] = set
+		}
+		set[ref.Name] = struct{}{}
+	}
+	owners = make([]string, 0, len(byOwnerSet))
+	for owner := range byOwnerSet {
+		owners = append(owners, owner)
+	}
+	sort.Strings(owners)
+	byOwner = make(map[string][]string, len(owners))
+	for _, owner := range owners {
+		names := make([]string, 0, len(byOwnerSet[owner]))
+		for n := range byOwnerSet[owner] {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		byOwner[owner] = names
+	}
+	return owners, byOwner
 }
 
 func (o *OraclePlanner) BuildCatalogPlan(cfg config.TeamConfig, database string, schemas []string, changedRefs []ddl.ObjectRef) []QueryStep {
@@ -96,38 +152,104 @@ func (o *OraclePlanner) BuildCatalogPlan(cfg config.TeamConfig, database string,
 		return nil
 	}
 	var steps []QueryStep
+	selective := len(changedRefs) > 0
 
-	// Group source-based objects for bulk ALL_SOURCE extraction (preserves original indentation).
-	sourceTypes := enabledSourceTypes(cfg)
-	if len(sourceTypes) > 0 {
-		whereFilter := ""
-		if len(changedRefs) > 0 {
-			pairs := make([]string, 0, len(changedRefs))
-			for _, ref := range changedRefs {
-				ot := mapToOracleSourceType(ref.Type)
-				if ot == "" {
-					continue
-				}
-				pairs = append(pairs, fmt.Sprintf("(OWNER = %s AND TYPE = %s AND NAME = %s)",
-					sqlQuoteLiteral(ref.Schema), sqlQuoteLiteral(ot), sqlQuoteLiteral(ref.Name)))
+	// Group source-based objects for ALL_SOURCE extraction (preserves original indentation).
+	// Always exclude recycle-bin BIN$% objects so ALL_SOURCE matches ALL_OBJECTS fingerprints.
+	if selective {
+		// Group changed source refs by canonical ObjectType, then by OWNER, and emit indexed
+		// NAME IN (...) batches (15 for PACKAGE BODY, 60 for other source types).
+		// Types fetch both 'TYPE' and 'TYPE BODY' in the same batch so they assemble cleanly into one file.
+		sourceOrder := []ddl.ObjectType{
+			ddl.TypeFunction,
+			ddl.TypePackage,
+			ddl.TypePackageBody,
+			ddl.TypeProcedure,
+			ddl.TypeTrigger,
+			ddl.TypeType,
+		}
+		refsByType := map[ddl.ObjectType][]ddl.ObjectRef{}
+		for _, ref := range changedRefs {
+			if !cfg.AllowsObjectType(string(ref.Type)) {
+				continue
 			}
-			if len(pairs) > 0 {
-				whereFilter = "AND (" + strings.Join(pairs, " OR ") + ")"
-			} else {
-				sourceTypes = nil
+			if mapToOracleSourceType(ref.Type) == "" {
+				continue
+			}
+			refsByType[ref.Type] = append(refsByType[ref.Type], ref)
+		}
+		for _, objType := range sourceOrder {
+			refs := refsByType[objType]
+			if len(refs) == 0 {
+				continue
+			}
+			typeClause := fmt.Sprintf("TYPE = %s", sqlQuoteLiteral(mapToOracleSourceType(objType)))
+			if objType == ddl.TypeType {
+				typeClause = "TYPE IN ('TYPE', 'TYPE BODY')"
+			}
+			batchSize := oraSourceBatchSize
+			if objType == ddl.TypePackageBody {
+				batchSize = oraPackageBodyBatchSize
+			}
+			owners, byOwner := groupOracleRefsByOwner(refs)
+			for _, owner := range owners {
+				names := byOwner[owner]
+				totalBatches := (len(names) + batchSize - 1) / batchSize
+				for start := 0; start < len(names); start += batchSize {
+					end := start + batchSize
+					if end > len(names) {
+						end = len(names)
+					}
+					batch := names[start:end]
+					purpose := "all_source:" + string(objType)
+					if totalBatches > 1 {
+						purpose = fmt.Sprintf("all_source:%s (%d/%d)", objType, (start/batchSize)+1, totalBatches)
+					}
+					steps = append(steps, QueryStep{
+						ID:       "ora_all_source",
+						Purpose:  purpose,
+						Database: database,
+						SQL: fmt.Sprintf(`SELECT OWNER, TYPE, NAME, LINE, TEXT
+FROM ALL_SOURCE
+WHERE OWNER = %s
+  AND %s
+  AND NAME NOT LIKE 'BIN$%%'
+  AND NAME IN (%s)
+ORDER BY OWNER, TYPE, NAME, LINE`, sqlQuoteLiteral(owner), typeClause, sqlInList(batch)),
+						MaxRows: 5000,
+					})
+				}
 			}
 		}
-		if len(sourceTypes) > 0 {
+	} else {
+		// Full catalog fallback (when called without fingerprints): split per source type
+		// so each query stays bounded and avoids mixing all types into one giant ROWNUM scan.
+		inSchemas := sqlInList(schemas)
+		fullSourceGroups := []struct {
+			objType    ddl.ObjectType
+			typeClause string
+		}{
+			{ddl.TypeFunction, "TYPE = 'FUNCTION'"},
+			{ddl.TypePackage, "TYPE = 'PACKAGE'"},
+			{ddl.TypePackageBody, "TYPE = 'PACKAGE BODY'"},
+			{ddl.TypeProcedure, "TYPE = 'PROCEDURE'"},
+			{ddl.TypeTrigger, "TYPE = 'TRIGGER'"},
+			{ddl.TypeType, "TYPE IN ('TYPE', 'TYPE BODY')"},
+		}
+		for _, grp := range fullSourceGroups {
+			if !cfg.AllowsObjectType(string(grp.objType)) {
+				continue
+			}
 			steps = append(steps, QueryStep{
 				ID:       "ora_all_source",
-				Purpose:  "all_source",
+				Purpose:  "all_source:" + string(grp.objType),
 				Database: database,
 				SQL: fmt.Sprintf(`SELECT OWNER, TYPE, NAME, LINE, TEXT
 FROM ALL_SOURCE
 WHERE OWNER IN (%s)
-  AND TYPE IN (%s)
-  %s
-ORDER BY OWNER, TYPE, NAME, LINE`, sqlInList(schemas), sqlInList(sourceTypes), whereFilter),
+  AND %s
+  AND NAME NOT LIKE 'BIN$%%'
+ORDER BY OWNER, TYPE, NAME, LINE`, inSchemas, grp.typeClause),
 				MaxRows: 5000,
 			})
 		}
@@ -136,7 +258,7 @@ ORDER BY OWNER, TYPE, NAME, LINE`, sqlInList(schemas), sqlInList(sourceTypes), w
 	// Metadata-based objects via direct ALL_* views (works without SELECT_CATALOG_ROLE and never throws ORA-31603).
 	inSchemas := sqlInList(schemas)
 	changedByType := func(objTypes ...ddl.ObjectType) (bool, []ddl.ObjectRef) {
-		if len(changedRefs) == 0 {
+		if !selective {
 			return true, nil
 		}
 		want := map[ddl.ObjectType]bool{}
@@ -151,104 +273,165 @@ ORDER BY OWNER, TYPE, NAME, LINE`, sqlInList(schemas), sqlInList(sourceTypes), w
 		}
 		return len(out) > 0, out
 	}
-	pairFilter := func(ownerCol, nameCol string, refs []ddl.ObjectRef) string {
-		if len(refs) == 0 {
-			return ""
-		}
-		parts := make([]string, 0, len(refs))
-		for _, ref := range refs {
-			parts = append(parts, fmt.Sprintf("(%s = %s AND %s = %s)",
-				ownerCol, sqlQuoteLiteral(ref.Schema), nameCol, sqlQuoteLiteral(ref.Name)))
-		}
-		return "AND (" + strings.Join(parts, " OR ") + ")"
-	}
 
-	if cfg.AllowsObjectType(string(ddl.TypeTable)) {
-		if ok, refs := changedByType(ddl.TypeTable); ok {
-			steps = append(steps,
-				QueryStep{
-					ID:       "ora_columns",
-					Purpose:  "columns",
-					Database: database,
-					SQL: fmt.Sprintf(`SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.DATA_DEFAULT, c.COLUMN_ID, cc.COMMENTS, c.CHAR_USED
+	appendTableTriplet := func(ownerFilter string, nameFilter func(string) string, suffix string) {
+		steps = append(steps,
+			QueryStep{
+				ID:       "ora_columns",
+				Purpose:  "columns" + suffix,
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.DATA_DEFAULT, c.COLUMN_ID, cc.COMMENTS, c.CHAR_USED
 FROM ALL_TAB_COLUMNS c
 JOIN ALL_TABLES t ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME
 LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME
-WHERE c.OWNER IN (%s)
+WHERE c.OWNER %s
   AND c.TABLE_NAME NOT LIKE 'BIN$%%'
   AND NOT EXISTS (SELECT 1 FROM ALL_MVIEWS mv WHERE mv.OWNER = c.OWNER AND mv.MVIEW_NAME = c.TABLE_NAME)
   %s
-ORDER BY c.OWNER, c.TABLE_NAME, c.COLUMN_ID`, inSchemas, pairFilter("c.OWNER", "c.TABLE_NAME", refs)),
-					MaxRows: 5000,
-				},
-				QueryStep{
-					ID:       "ora_constraints",
-					Purpose:  "constraints",
-					Database: database,
-					SQL: fmt.Sprintf(`SELECT con.OWNER, con.TABLE_NAME, con.CONSTRAINT_NAME, con.CONSTRAINT_TYPE,
+ORDER BY c.OWNER, c.TABLE_NAME, c.COLUMN_ID`, ownerFilter, nameFilter("c.TABLE_NAME")),
+				MaxRows: 5000,
+			},
+			QueryStep{
+				ID:       "ora_constraints",
+				Purpose:  "constraints" + suffix,
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT con.OWNER, con.TABLE_NAME, con.CONSTRAINT_NAME, con.CONSTRAINT_TYPE,
        cc.COLUMN_NAME, cc.POSITION,
        rcon.OWNER AS R_OWNER, rcon.TABLE_NAME AS R_TABLE, con.DELETE_RULE,
        con.SEARCH_CONDITION
 FROM ALL_CONSTRAINTS con
 LEFT JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = con.OWNER AND cc.CONSTRAINT_NAME = con.CONSTRAINT_NAME AND cc.TABLE_NAME = con.TABLE_NAME
 LEFT JOIN ALL_CONSTRAINTS rcon ON rcon.OWNER = con.R_OWNER AND rcon.CONSTRAINT_NAME = con.R_CONSTRAINT_NAME
-WHERE con.OWNER IN (%s)
+WHERE con.OWNER %s
   AND con.CONSTRAINT_TYPE IN ('P', 'U', 'R', 'C')
   AND con.TABLE_NAME NOT LIKE 'BIN$%%'
   AND NOT EXISTS (SELECT 1 FROM ALL_MVIEWS mv WHERE mv.OWNER = con.OWNER AND mv.MVIEW_NAME = con.TABLE_NAME)
   %s
 ORDER BY con.OWNER, con.TABLE_NAME,
          CASE con.CONSTRAINT_TYPE WHEN 'P' THEN 1 WHEN 'U' THEN 2 WHEN 'C' THEN 3 WHEN 'R' THEN 4 ELSE 5 END,
-         con.CONSTRAINT_NAME, cc.POSITION`, inSchemas, pairFilter("con.OWNER", "con.TABLE_NAME", refs)),
-					MaxRows: 5000,
-				},
-				QueryStep{
-					ID:       "ora_table_comments",
-					Purpose:  "comments",
-					Database: database,
-					SQL: fmt.Sprintf(`SELECT tc.OWNER, tc.TABLE_NAME, tc.COMMENTS
+         con.CONSTRAINT_NAME, cc.POSITION`, ownerFilter, nameFilter("con.TABLE_NAME")),
+				MaxRows: 5000,
+			},
+			QueryStep{
+				ID:       "ora_table_comments",
+				Purpose:  "comments" + suffix,
+				Database: database,
+				SQL: fmt.Sprintf(`SELECT tc.OWNER, tc.TABLE_NAME, tc.COMMENTS
 FROM ALL_TAB_COMMENTS tc
-WHERE tc.OWNER IN (%s)
+WHERE tc.OWNER %s
   AND tc.TABLE_TYPE = 'TABLE'
   AND tc.COMMENTS IS NOT NULL
   AND tc.TABLE_NAME NOT LIKE 'BIN$%%'
   %s
-ORDER BY tc.OWNER, tc.TABLE_NAME`, inSchemas, pairFilter("tc.OWNER", "tc.TABLE_NAME", refs)),
-					MaxRows: 5000,
-				},
-			)
+ORDER BY tc.OWNER, tc.TABLE_NAME`, ownerFilter, nameFilter("tc.TABLE_NAME")),
+				MaxRows: 5000,
+			},
+		)
+	}
+
+	if cfg.AllowsObjectType(string(ddl.TypeTable)) {
+		if ok, refs := changedByType(ddl.TypeTable); ok {
+			if !selective || len(refs) > oraTableFullThreshold {
+				appendTableTriplet("IN ("+inSchemas+")", func(string) string { return "" }, "")
+			} else {
+				owners, byOwner := groupOracleRefsByOwner(refs)
+				for _, owner := range owners {
+					names := byOwner[owner]
+					totalBatches := (len(names) + oraMetadataBatchSize - 1) / oraMetadataBatchSize
+					for start := 0; start < len(names); start += oraMetadataBatchSize {
+						end := start + oraMetadataBatchSize
+						if end > len(names) {
+							end = len(names)
+						}
+						inNames := sqlInList(names[start:end])
+						suffix := ""
+						if totalBatches > 1 {
+							suffix = fmt.Sprintf(" (%d/%d)", (start/oraMetadataBatchSize)+1, totalBatches)
+						}
+						appendTableTriplet("= "+sqlQuoteLiteral(owner), func(col string) string {
+							return fmt.Sprintf("AND %s IN (%s)", col, inNames)
+						}, suffix)
+					}
+				}
+			}
 		}
 	}
 
 	if cfg.AllowsObjectType(string(ddl.TypeView)) {
 		if ok, refs := changedByType(ddl.TypeView); ok {
-			steps = append(steps, QueryStep{
-				ID:       "ora_views",
-				Purpose:  "views",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT OWNER, VIEW_NAME, TEXT
+			if !selective || len(refs) > oraMetadataFullThreshold {
+				steps = append(steps, QueryStep{
+					ID:       "ora_views",
+					Purpose:  "views",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT OWNER, VIEW_NAME, TEXT
 FROM ALL_VIEWS
 WHERE OWNER IN (%s)
-  %s
-ORDER BY OWNER, VIEW_NAME`, inSchemas, pairFilter("OWNER", "VIEW_NAME", refs)),
-				MaxRows: 5000,
-			})
+ORDER BY OWNER, VIEW_NAME`, inSchemas),
+					MaxRows: 5000,
+				})
+			} else {
+				owners, byOwner := groupOracleRefsByOwner(refs)
+				for _, owner := range owners {
+					names := byOwner[owner]
+					for start := 0; start < len(names); start += oraMetadataBatchSize {
+						end := start + oraMetadataBatchSize
+						if end > len(names) {
+							end = len(names)
+						}
+						steps = append(steps, QueryStep{
+							ID:       "ora_views",
+							Purpose:  "views",
+							Database: database,
+							SQL: fmt.Sprintf(`SELECT OWNER, VIEW_NAME, TEXT
+FROM ALL_VIEWS
+WHERE OWNER = %s
+  AND VIEW_NAME IN (%s)
+ORDER BY OWNER, VIEW_NAME`, sqlQuoteLiteral(owner), sqlInList(names[start:end])),
+							MaxRows: 5000,
+						})
+					}
+				}
+			}
 		}
 	}
 
 	if cfg.AllowsObjectType(string(ddl.TypeMaterializedView)) {
 		if ok, refs := changedByType(ddl.TypeMaterializedView); ok {
-			steps = append(steps, QueryStep{
-				ID:       "ora_matviews",
-				Purpose:  "matviews",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT OWNER, MVIEW_NAME, QUERY
+			if !selective || len(refs) > oraMetadataFullThreshold {
+				steps = append(steps, QueryStep{
+					ID:       "ora_matviews",
+					Purpose:  "matviews",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT OWNER, MVIEW_NAME, QUERY
 FROM ALL_MVIEWS
 WHERE OWNER IN (%s)
-  %s
-ORDER BY OWNER, MVIEW_NAME`, inSchemas, pairFilter("OWNER", "MVIEW_NAME", refs)),
-				MaxRows: 5000,
-			})
+ORDER BY OWNER, MVIEW_NAME`, inSchemas),
+					MaxRows: 5000,
+				})
+			} else {
+				owners, byOwner := groupOracleRefsByOwner(refs)
+				for _, owner := range owners {
+					names := byOwner[owner]
+					for start := 0; start < len(names); start += oraMetadataBatchSize {
+						end := start + oraMetadataBatchSize
+						if end > len(names) {
+							end = len(names)
+						}
+						steps = append(steps, QueryStep{
+							ID:       "ora_matviews",
+							Purpose:  "matviews",
+							Database: database,
+							SQL: fmt.Sprintf(`SELECT OWNER, MVIEW_NAME, QUERY
+FROM ALL_MVIEWS
+WHERE OWNER = %s
+  AND MVIEW_NAME IN (%s)
+ORDER BY OWNER, MVIEW_NAME`, sqlQuoteLiteral(owner), sqlInList(names[start:end])),
+							MaxRows: 5000,
+						})
+					}
+				}
+			}
 		}
 	}
 
@@ -258,11 +441,12 @@ ORDER BY OWNER, MVIEW_NAME`, inSchemas, pairFilter("OWNER", "MVIEW_NAME", refs))
 			if !cfg.Objects.IncludeImplicit {
 				implicitIdx = `AND i.INDEX_NAME NOT LIKE 'SYS_C%'`
 			}
-			steps = append(steps, QueryStep{
-				ID:       "ora_indexes",
-				Purpose:  "indexes",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT i.OWNER, i.INDEX_NAME, i.TABLE_OWNER, i.TABLE_NAME, i.INDEX_TYPE, i.UNIQUENESS,
+			if !selective || len(refs) > oraMetadataFullThreshold {
+				steps = append(steps, QueryStep{
+					ID:       "ora_indexes",
+					Purpose:  "indexes",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT i.OWNER, i.INDEX_NAME, i.TABLE_OWNER, i.TABLE_NAME, i.INDEX_TYPE, i.UNIQUENESS,
        ic.COLUMN_NAME, ic.COLUMN_POSITION, ic.DESCEND
 FROM ALL_INDEXES i
 JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME
@@ -271,26 +455,77 @@ WHERE i.OWNER IN (%s)
   AND i.INDEX_NAME NOT LIKE 'BIN$%%'
   AND i.INDEX_NAME NOT LIKE 'SYS_IL%%'
   %s
+ORDER BY i.OWNER, i.INDEX_NAME, ic.COLUMN_POSITION`, inSchemas, implicitIdx),
+					MaxRows: 5000,
+				})
+			} else {
+				owners, byOwner := groupOracleRefsByOwner(refs)
+				for _, owner := range owners {
+					names := byOwner[owner]
+					for start := 0; start < len(names); start += oraMetadataBatchSize {
+						end := start + oraMetadataBatchSize
+						if end > len(names) {
+							end = len(names)
+						}
+						steps = append(steps, QueryStep{
+							ID:       "ora_indexes",
+							Purpose:  "indexes",
+							Database: database,
+							SQL: fmt.Sprintf(`SELECT i.OWNER, i.INDEX_NAME, i.TABLE_OWNER, i.TABLE_NAME, i.INDEX_TYPE, i.UNIQUENESS,
+       ic.COLUMN_NAME, ic.COLUMN_POSITION, ic.DESCEND
+FROM ALL_INDEXES i
+JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME
+WHERE i.OWNER = %s
+  AND i.INDEX_TYPE != 'LOB'
+  AND i.INDEX_NAME NOT LIKE 'BIN$%%'
+  AND i.INDEX_NAME NOT LIKE 'SYS_IL%%'
   %s
-ORDER BY i.OWNER, i.INDEX_NAME, ic.COLUMN_POSITION`, inSchemas, implicitIdx, pairFilter("i.OWNER", "i.INDEX_NAME", refs)),
-				MaxRows: 5000,
-			})
+  AND i.INDEX_NAME IN (%s)
+ORDER BY i.OWNER, i.INDEX_NAME, ic.COLUMN_POSITION`, sqlQuoteLiteral(owner), implicitIdx, sqlInList(names[start:end])),
+							MaxRows: 5000,
+						})
+					}
+				}
+			}
 		}
 	}
 
 	if cfg.AllowsObjectType(string(ddl.TypeSequence)) {
 		if ok, refs := changedByType(ddl.TypeSequence); ok {
-			steps = append(steps, QueryStep{
-				ID:       "ora_sequences",
-				Purpose:  "sequences",
-				Database: database,
-				SQL: fmt.Sprintf(`SELECT SEQUENCE_OWNER, SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT_BY, CYCLE_FLAG, ORDER_FLAG, CACHE_SIZE, LAST_NUMBER
+			if !selective || len(refs) > oraMetadataFullThreshold {
+				steps = append(steps, QueryStep{
+					ID:       "ora_sequences",
+					Purpose:  "sequences",
+					Database: database,
+					SQL: fmt.Sprintf(`SELECT SEQUENCE_OWNER, SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT_BY, CYCLE_FLAG, ORDER_FLAG, CACHE_SIZE, LAST_NUMBER
 FROM ALL_SEQUENCES
 WHERE SEQUENCE_OWNER IN (%s)
-  %s
-ORDER BY SEQUENCE_OWNER, SEQUENCE_NAME`, inSchemas, pairFilter("SEQUENCE_OWNER", "SEQUENCE_NAME", refs)),
-				MaxRows: 5000,
-			})
+ORDER BY SEQUENCE_OWNER, SEQUENCE_NAME`, inSchemas),
+					MaxRows: 5000,
+				})
+			} else {
+				owners, byOwner := groupOracleRefsByOwner(refs)
+				for _, owner := range owners {
+					names := byOwner[owner]
+					for start := 0; start < len(names); start += oraMetadataBatchSize {
+						end := start + oraMetadataBatchSize
+						if end > len(names) {
+							end = len(names)
+						}
+						steps = append(steps, QueryStep{
+							ID:       "ora_sequences",
+							Purpose:  "sequences",
+							Database: database,
+							SQL: fmt.Sprintf(`SELECT SEQUENCE_OWNER, SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT_BY, CYCLE_FLAG, ORDER_FLAG, CACHE_SIZE, LAST_NUMBER
+FROM ALL_SEQUENCES
+WHERE SEQUENCE_OWNER = %s
+  AND SEQUENCE_NAME IN (%s)
+ORDER BY SEQUENCE_OWNER, SEQUENCE_NAME`, sqlQuoteLiteral(owner), sqlInList(names[start:end])),
+							MaxRows: 5000,
+						})
+					}
+				}
+			}
 		}
 	}
 
@@ -648,6 +883,25 @@ func (o *OraclePlanner) ParseObjects(cfg config.TeamConfig, database string, res
 	}
 
 	// Reassemble ALL_SOURCE lines deterministically.
+	// Combine TYPE + TYPE BODY of the same (schema, name) into one types/<NAME>.sql object
+	// so they never collide on the same filename or overwrite each other's fingerprints.
+	assembleSource := func(lines []srcLine) string {
+		sort.Slice(lines, func(i, j int) bool { return lines[i].line < lines[j].line })
+		var b strings.Builder
+		b.WriteString("CREATE OR REPLACE ")
+		for _, l := range lines {
+			b.WriteString(l.text)
+		}
+		raw := b.String()
+		if !strings.HasSuffix(raw, "\n") {
+			raw += "\n"
+		}
+		if !strings.HasSuffix(strings.TrimSpace(raw), "/") {
+			raw += "/\n"
+		}
+		return raw
+	}
+
 	keys := make([]srcKey, 0, len(sources))
 	for k := range sources {
 		keys = append(keys, k)
@@ -662,20 +916,18 @@ func (o *OraclePlanner) ParseObjects(cfg config.TeamConfig, database string, res
 		return keys[i].name < keys[j].name
 	})
 
+	consumedTypeBody := map[srcKey]bool{}
 	for _, k := range keys {
-		lines := sources[k]
-		sort.Slice(lines, func(i, j int) bool { return lines[i].line < lines[j].line })
-		var b strings.Builder
-		b.WriteString("CREATE OR REPLACE ")
-		for _, l := range lines {
-			b.WriteString(l.text)
+		if k.oraType == "TYPE BODY" && consumedTypeBody[k] {
+			continue
 		}
-		raw := b.String()
-		if !strings.HasSuffix(raw, "\n") {
-			raw += "\n"
-		}
-		if !strings.HasSuffix(strings.TrimSpace(raw), "/") {
-			raw += "/\n"
+		raw := assembleSource(sources[k])
+		if k.oraType == "TYPE" {
+			bodyKey := srcKey{schema: k.schema, oraType: "TYPE BODY", name: k.name}
+			if bodyLines, hasBody := sources[bodyKey]; hasBody {
+				raw += "\n" + assembleSource(bodyLines)
+				consumedTypeBody[bodyKey] = true
+			}
 		}
 		objType := mapOracleType(k.oraType)
 		if objType == "" {
@@ -732,8 +984,8 @@ func oracleEnabledTypes(cfg config.TeamConfig) []string {
 		{string(ddl.TypePackage), "PACKAGE"},
 		{string(ddl.TypePackageBody), "PACKAGE BODY"},
 		{string(ddl.TypeSequence), "SEQUENCE"},
+		// TYPE BODY fingerprint is folded into the parent TYPE row via BODY_FP so they never collide.
 		{string(ddl.TypeType), "TYPE"},
-		{string(ddl.TypeType), "TYPE BODY"},
 	}
 	for _, pair := range pairs {
 		if cfg.AllowsObjectType(pair[0]) {

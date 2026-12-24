@@ -532,6 +532,57 @@ async function streamTableChunks(
   }
 }
 
+async function streamBufferedPayload(
+  workspaceId: string,
+  database: string,
+  payload: QueryResultPayload,
+  origin: "external" | "realtime",
+  opts?: {
+    skipIndexRebuild?: boolean;
+    skipStateSave?: boolean;
+    onChunk?: (done: number, total: number) => void;
+  },
+): Promise<SyncReport> {
+  const total = payload.rows.length;
+  if (total === 0) {
+    return { workspaceId, added: [], updated: [], deleted: [], unchanged: 0, durationMs: 0 };
+  }
+  await invoke("dbsync/stream/begin", { workspaceId, database }, 30000);
+  const chunks = chunkRowsByBytes(payload.rows, MAX_CHUNK_BYTES);
+  let done = 0;
+  for (const slice of chunks) {
+    await invoke(
+      "dbsync/stream/push",
+      {
+        workspaceId,
+        database,
+        result: {
+          stepId: payload.stepId,
+          columns: payload.columns,
+          rows: slice,
+          truncated: payload.truncated,
+        },
+      },
+      60000,
+    );
+    done += slice.length;
+    opts?.onChunk?.(done, total);
+  }
+  return invoke<SyncReport>(
+    "dbsync/stream/flush",
+    {
+      workspaceId,
+      database,
+      origin,
+      skipIndexRebuild: opts?.skipIndexRebuild ?? true,
+      skipStateSave: opts?.skipStateSave ?? true,
+    },
+    120000,
+  );
+}
+
+const MULTI_ROW_OBJECT_STEPS = new Set(["ora_all_source", "ora_indexes"]);
+
 async function applyPayloadChunked(
   workspaceId: string,
   database: string,
@@ -780,9 +831,17 @@ async function runCatalogSteps(
         checkCancel();
         if (payload.rows.length > 0) {
           reportStepPct(`[${scopeLabel}] Writing ${step.purpose} (${payload.rows.length} rows)…`);
-          const rep = await applyPayloadChunked(ws.id, db, payload, (done, tot) => {
-            reportStepPct(`[${scopeLabel}] Writing ${step.purpose} (${done}/${tot})…`);
-          });
+          const rep = MULTI_ROW_OBJECT_STEPS.has(step.id)
+            ? await streamBufferedPayload(ws.id, db, payload, "external", {
+                skipIndexRebuild: true,
+                skipStateSave: true,
+                onChunk: (done, tot) => {
+                  reportStepPct(`[${scopeLabel}] Streaming ${step.purpose} (${done}/${tot})…`);
+                },
+              })
+            : await applyPayloadChunked(ws.id, db, payload, (done, tot) => {
+                reportStepPct(`[${scopeLabel}] Writing ${step.purpose} (${done}/${tot})…`);
+              });
           totalReport.added.push(...rep.added);
           totalReport.updated.push(...rep.updated);
           if (rep.conflicts?.length) {
@@ -1143,16 +1202,22 @@ export async function runTargetedSync(
     onProgress?.(`Syncing ${ev.parsed.schema || ""}.${ev.parsed.name || ""}…`);
     const results: QueryResultPayload[] = [];
     for (const step of plan.steps) {
-      const { payload } = await runQueryStep(ws.connectionId, step, 60000);
+      const payload = await runQueryStepPaginated(ws.connectionId, ws.dialect, step, 60000);
       results.push(payload);
     }
-    const rep = await invoke<SyncReport>("dbsync/apply/snapshot", {
-      workspaceId: ws.id,
-      database: db,
-      origin: "realtime",
-      results,
-      isFullReconcile: false,
-    });
+    const singleMultiRow = results.length === 1 && MULTI_ROW_OBJECT_STEPS.has(results[0].stepId);
+    const rep = singleMultiRow
+      ? await streamBufferedPayload(ws.id, db, results[0], "realtime", {
+          skipIndexRebuild: false,
+          skipStateSave: false,
+        })
+      : await invoke<SyncReport>("dbsync/apply/snapshot", {
+          workspaceId: ws.id,
+          database: db,
+          origin: "realtime",
+          results,
+          isFullReconcile: false,
+        });
     merged.added.push(...rep.added);
     merged.updated.push(...rep.updated);
     merged.deleted.push(...rep.deleted);

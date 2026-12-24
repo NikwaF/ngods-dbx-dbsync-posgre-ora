@@ -753,3 +753,132 @@ func TestOverloadDetectionAcrossChunksAndLongSignatures(t *testing.T) {
 		t.Fatalf("expected both overloads to get __<sig> suffixes: %s, %s", repA.Added[0], repB.Added[0])
 	}
 }
+
+func TestOracleSelectiveBatchingTypeBodyAndStreamBuffer(t *testing.T) {
+	o := &OraclePlanner{}
+	cfg := config.DefaultTeamConfig(config.DialectOracle)
+
+	// 1. Fingerprint query combines TYPE + TYPE BODY via BODY_FP and never emits TYPE BODY as separate OBJECT_TYPE.
+	fpStep := o.BuildFingerprintQuery(cfg, "mcgdata", []string{"MCGDATA"})
+	if fpStep == nil {
+		t.Fatalf("expected ora_fingerprints step")
+	}
+	if !strings.Contains(fpStep.SQL, "BODY_FP") || strings.Contains(fpStep.SQL, "'TYPE BODY')") {
+		t.Fatalf("expected BODY_FP scalar subquery and no separate TYPE BODY in OBJECT_TYPE IN-list:\n%s", fpStep.SQL)
+	}
+	fps, err := o.ParseFingerprints("mcgdata", QueryResult{
+		StepID: "ora_fingerprints",
+		Rows: [][]any{
+			{"MCGDATA", "TYPE", "PLJSON", "2025-01-01T00:00:00", "2025-01-01:00:00:00", "VALID", "2025-01-02T00:00:00|2025-01-02:00:00:00|VALID"},
+			{"MCGDATA", "TYPE", "SIMPLE_OBJ", "2025-01-01T00:00:00", "2025-01-01:00:00:00", "VALID", nil},
+		},
+	})
+	if err != nil || len(fps) != 2 {
+		t.Fatalf("unexpected ParseFingerprints: %+v err=%v", fps, err)
+	}
+	if !strings.Contains(fps[0].Fingerprint, "||2025-01-02T00:00:00|") {
+		t.Fatalf("expected combined spec||body fingerprint for PLJSON, got %q", fps[0].Fingerprint)
+	}
+	if strings.Contains(fps[1].Fingerprint, "||") {
+		t.Fatalf("expected plain spec fingerprint for SIMPLE_OBJ without body, got %q", fps[1].Fingerprint)
+	}
+
+	// 2. Selective BuildCatalogPlan batches procedures (60/batch) and package bodies (15/batch),
+	// excludes BIN$%, fetches TYPE+TYPE BODY together, and emits 0 table steps when no tables changed.
+	refs := make([]ddl.ObjectRef, 0, 170)
+	for i := 0; i < 130; i++ {
+		refs = append(refs, ddl.ObjectRef{
+			Database: "mcgdata", Schema: "MCGDATA", Type: ddl.TypeProcedure,
+			Name: "SP_" + string(rune('A'+(i/26))) + "_" + string(rune('A'+(i%26))),
+		})
+	}
+	for i := 0; i < 35; i++ {
+		refs = append(refs, ddl.ObjectRef{
+			Database: "mcgdata", Schema: "MCGDATA", Type: ddl.TypePackageBody,
+			Name: "PKG_" + string(rune('A'+(i/26))) + "_" + string(rune('A'+(i%26))),
+		})
+	}
+	refs = append(refs, ddl.ObjectRef{Database: "mcgdata", Schema: "MCGDATA", Type: ddl.TypeType, Name: "PLJSON"})
+
+	steps := o.BuildCatalogPlan(cfg, "mcgdata", []string{"MCGDATA"}, refs)
+	procBatches, pkgBodyBatches, typeBatches, tableSteps := 0, 0, 0, 0
+	for _, s := range steps {
+		switch s.ID {
+		case "ora_columns", "ora_constraints", "ora_table_comments":
+			tableSteps++
+		case "ora_all_source":
+			if !strings.Contains(s.SQL, "NAME NOT LIKE 'BIN$%'") {
+				t.Fatalf("ora_all_source missing BIN$%% filter:\n%s", s.SQL)
+			}
+			if !strings.Contains(s.SQL, "NAME IN (") {
+				t.Fatalf("expected indexed NAME IN (...) batching:\n%s", s.SQL)
+			}
+			if strings.Contains(s.SQL, "TYPE = 'PROCEDURE'") {
+				procBatches++
+			} else if strings.Contains(s.SQL, "TYPE = 'PACKAGE BODY'") {
+				pkgBodyBatches++
+			} else if strings.Contains(s.SQL, "TYPE IN ('TYPE', 'TYPE BODY')") {
+				typeBatches++
+			}
+		}
+	}
+	if tableSteps != 0 {
+		t.Fatalf("expected 0 table steps when only source objects changed, got %d", tableSteps)
+	}
+	if procBatches != 3 {
+		t.Fatalf("expected 3 procedure batches for 130 procedures (60+60+10), got %d", procBatches)
+	}
+	if pkgBodyBatches != 3 {
+		t.Fatalf("expected 3 package body batches for 35 package bodies (15+15+5), got %d", pkgBodyBatches)
+	}
+	if typeBatches != 1 {
+		t.Fatalf("expected 1 TYPE+TYPE BODY batch, got %d", typeBatches)
+	}
+
+	// 3. Stream buffer reassembles a PACKAGE BODY split across 2 RPC chunks + combines TYPE & TYPE BODY whole.
+	store, err := state.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(store, nil)
+	engine.ResetStreamBuffer("ws-ora", "mcgdata")
+	engine.PushStreamChunk("ws-ora", "mcgdata", QueryResult{
+		StepID: "ora_all_source",
+		Rows: [][]any{
+			{"MCGDATA", "PACKAGE BODY", "BIG_PKG", 1, "PACKAGE BODY BIG_PKG AS\n"},
+			{"MCGDATA", "PACKAGE BODY", "BIG_PKG", 2, "  PROCEDURE P1 IS BEGIN NULL; END;\n"},
+			{"MCGDATA", "TYPE", "PLJSON", 1, "TYPE PLJSON AS OBJECT (v NUMBER);\n"},
+		},
+	})
+	engine.PushStreamChunk("ws-ora", "mcgdata", QueryResult{
+		StepID: "ora_all_source",
+		Rows: [][]any{
+			{"MCGDATA", "PACKAGE BODY", "BIG_PKG", 3, "END BIG_PKG;\n"},
+			{"MCGDATA", "TYPE BODY", "PLJSON", 1, "TYPE BODY PLJSON AS\n"},
+			{"MCGDATA", "TYPE BODY", "PLJSON", 2, "END;\n"},
+		},
+	})
+	buffered, complete := engine.TakeStreamBuffer("ws-ora", "mcgdata")
+	if !complete || len(buffered) != 2 {
+		t.Fatalf("expected 2 buffered chunks, got len=%d complete=%v", len(buffered), complete)
+	}
+	objs, parseComplete, err := o.ParseObjects(cfg, "mcgdata", buffered)
+	if err != nil || !parseComplete || len(objs) != 2 {
+		t.Fatalf("unexpected ParseObjects from streamBuf: len=%d complete=%v err=%v", len(objs), parseComplete, err)
+	}
+	var gotPkg, gotType string
+	for _, obj := range objs {
+		if obj.Ref.Type == ddl.TypePackageBody && obj.Ref.Name == "BIG_PKG" {
+			gotPkg = obj.DDL
+		}
+		if obj.Ref.Type == ddl.TypeType && obj.Ref.Name == "PLJSON" {
+			gotType = obj.DDL
+		}
+	}
+	if !strings.Contains(gotPkg, "CREATE OR REPLACE PACKAGE BODY BIG_PKG AS") || !strings.Contains(gotPkg, "END BIG_PKG;") {
+		t.Fatalf("streamBuf failed to reassemble split PACKAGE BODY:\n%s", gotPkg)
+	}
+	if !strings.Contains(gotType, "CREATE OR REPLACE TYPE PLJSON AS OBJECT") || !strings.Contains(gotType, "CREATE OR REPLACE TYPE BODY PLJSON AS") {
+		t.Fatalf("expected combined TYPE + TYPE BODY DDL:\n%s", gotType)
+	}
+}
