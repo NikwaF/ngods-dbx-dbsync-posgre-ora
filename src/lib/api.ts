@@ -64,6 +64,21 @@ export interface QueryResultPayload {
   error?: string;
 }
 
+export interface FileFailure {
+  path: string;
+  error: string;
+}
+
+/** Deletions the sidecar held back until the user confirms them. */
+export interface PendingDelete {
+  token: string;
+  database: string;
+  reason: "no_match" | "mass_delete" | "oracle_visibility";
+  count: number;
+  tracked: number;
+  sample: string[];
+}
+
 export interface SyncReport {
   workspaceId: string;
   added: string[];
@@ -71,8 +86,31 @@ export interface SyncReport {
   deleted: string[];
   conflicts?: string[];
   unchanged: number;
+  /** PG trigger files moved from <trigger>.sql to <table>__<trigger>.sql. */
+  renamed?: number;
   skippedDelete?: boolean;
+  /** Files that could not be written or removed; the next sync retries them. */
+  failed?: FileFailure[];
+  pendingDelete?: PendingDelete;
+  /** One entry per database, collected by runHostSync. */
+  pendingDeletes?: PendingDelete[];
   durationMs: number;
+}
+
+/** Appends conflicts and failed files of one step to an aggregated report. */
+function absorbIssues(total: SyncReport, rep: SyncReport): void {
+  if (rep.conflicts?.length) total.conflicts = [...(total.conflicts || []), ...rep.conflicts];
+  if (rep.failed?.length) total.failed = [...(total.failed || []), ...rep.failed];
+  if (rep.renamed) total.renamed = (total.renamed || 0) + rep.renamed;
+}
+
+/** Applies held-back deletions after the user confirmed them. */
+export function confirmPendingDelete(workspaceId: string, pd: PendingDelete): Promise<SyncReport> {
+  return invoke<SyncReport>(
+    "dbsync/apply/confirmDeletes",
+    { workspaceId, database: pd.database, token: pd.token },
+    120000,
+  );
 }
 
 export type ChangeOrigin = "mine" | "external" | "mine_on_external" | "conflict";
@@ -158,6 +196,8 @@ export interface PendingDDLEvent {
     type?: string;
     schema?: string;
     name?: string;
+    /** Table of a PG trigger. */
+    table?: string;
     needsSchemaReconcile: boolean;
   };
 }
@@ -627,9 +667,7 @@ async function applyPayloadChunked(
     agg.added.push(...rep.added);
     agg.updated.push(...rep.updated);
     agg.deleted.push(...rep.deleted);
-    if (rep.conflicts?.length) {
-      agg.conflicts = [...(agg.conflicts || []), ...rep.conflicts];
-    }
+    absorbIssues(agg, rep);
     agg.unchanged += rep.unchanged;
     agg.durationMs += rep.durationMs;
     done += slice.length;
@@ -777,9 +815,7 @@ async function runCatalogSteps(
     );
     totalReport.added.push(...rep.added);
     totalReport.updated.push(...rep.updated);
-    if (rep.conflicts?.length) {
-      totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
-    }
+    absorbIssues(totalReport, rep);
     totalReport.unchanged += rep.unchanged;
     emit({
       level: "ok",
@@ -844,9 +880,7 @@ async function runCatalogSteps(
               });
           totalReport.added.push(...rep.added);
           totalReport.updated.push(...rep.updated);
-          if (rep.conflicts?.length) {
-            totalReport.conflicts = [...(totalReport.conflicts || []), ...rep.conflicts];
-          }
+          absorbIssues(totalReport, rep);
           totalReport.unchanged += rep.unchanged;
           emit({
             level: "ok",
@@ -1018,15 +1052,10 @@ export async function runHostSync(
             workspaceId: ws.id,
             database: db,
             schemas: filteredSchemas,
-            complete: fpComplete && cfg.dialect === "postgres",
+            complete: fpComplete,
           },
           60000,
         );
-
-        // Oracle fingerprints don't cover every DDL delete safely unless full check succeeds.
-        if (cfg.dialect === "oracle") {
-          dbAllComplete = false;
-        }
 
         emit({
           level: "info",
@@ -1107,18 +1136,28 @@ export async function runHostSync(
       );
       dbFinalized = true;
       totalReport.deleted.push(...fin.deleted);
-      if (fin.conflicts?.length) {
-        totalReport.conflicts = [...(totalReport.conflicts || []), ...fin.conflicts];
+      absorbIssues(totalReport, fin);
+      if (fin.pendingDelete) {
+        totalReport.pendingDeletes = [...(totalReport.pendingDeletes || []), fin.pendingDelete];
       }
       totalReport.skippedDelete = totalReport.skippedDelete || fin.skippedDelete;
       emit({
         level: fin.skippedDelete ? "warn" : "ok",
         scope: `${dbLabel} · finalize`,
-        message: fin.skippedDelete
+        message: fin.pendingDelete
+          ? `${fin.pendingDelete.count} of ${fin.pendingDelete.tracked} object(s) not found in the DB — nothing deleted, waiting for confirmation: ${fin.pendingDelete.sample.slice(0, 5).join(", ")}${fin.pendingDelete.count > 5 ? "…" : ""}`
+          : fin.skippedDelete
           ? "Finished (Safe Delete Guard skipped deletions — incremental or truncated)."
           : `Reconciled: -${fin.deleted.length} deleted`,
         elapsedMs: fin.durationMs,
       });
+      if (fin.renamed) {
+        emit({
+          level: "info",
+          scope: `${dbLabel} · finalize`,
+          message: `Renamed ${fin.renamed} trigger file(s) to <table>__<trigger>.sql (one-time change in v0.1.30)`,
+        });
+      }
     } finally {
       if (!dbFinalized) {
         await invoke(
@@ -1221,6 +1260,7 @@ export async function runTargetedSync(
     merged.added.push(...rep.added);
     merged.updated.push(...rep.updated);
     merged.deleted.push(...rep.deleted);
+    absorbIssues(merged, rep);
     merged.unchanged += rep.unchanged;
     merged.durationMs += rep.durationMs;
   }

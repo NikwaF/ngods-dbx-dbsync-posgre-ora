@@ -24,6 +24,18 @@ type BatchHEADReader interface {
 	ReadHEADBlobs(ctx context.Context, repoPath string, relPaths []string, fn func(relPath string, data []byte)) error
 }
 
+// SnapshotReader optionally reads blobs by object id. It gives access to the last synced DB
+// snapshot even after the local change was committed.
+type SnapshotReader interface {
+	ReadBlobsByOID(ctx context.Context, repoPath string, oids []string, fn func(oid string, data []byte)) error
+}
+
+// tableBaseline is the previous version a modified table is compared with.
+type tableBaseline struct {
+	sql    string
+	fromDB bool // sql is exactly the last synced DB snapshot, not just whatever HEAD holds
+}
+
 // PreviewOptions configures SQL migration / deploy script generation.
 type PreviewOptions struct {
 	Paths           []string `json:"paths,omitempty"`
@@ -83,21 +95,7 @@ func BuildDeployPreview(
 		return ordered[i].Path < ordered[j].Path
 	})
 
-	// Batch-read HEAD blobs for all modified tables in ONE git cat-file --batch call.
-	headCache := map[string]string{}
-	if batchReader, ok := head.(BatchHEADReader); ok {
-		var tablePaths []string
-		for _, item := range ordered {
-			if item.Kind == DriftModified && item.Type == ddl.TypeTable {
-				tablePaths = append(tablePaths, item.Path)
-			}
-		}
-		if len(tablePaths) > 0 {
-			_ = batchReader.ReadHEADBlobs(ctx, ws.RepoPath, tablePaths, func(relPath string, data []byte) {
-				headCache[relPath] = string(data)
-			})
-		}
-	}
+	baselines := loadTableBaselines(ctx, ws.RepoPath, cfg, head, ordered)
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	preview := &DeployPreview{
@@ -187,12 +185,7 @@ func BuildDeployPreview(
 					writeStr(stmt + "\n\n")
 					secStmts++
 				} else if item.Type == ddl.TypeTable {
-					prevSQL, hasCached := headCache[item.Path]
-					var tableReader HEADReader
-					if !hasCached {
-						tableReader = head
-					}
-					diffSQL, diffStmts, diffWarns, destructive := buildTableMigrationWithPrev(ctx, ws.RepoPath, tableReader, prevSQL, hasCached, cfg.Dialect, item, curSQL, opts.IncludeDrops)
+					diffSQL, diffStmts, diffWarns, destructive := buildTableMigration(baselines[item.Path], cfg.Dialect, item, curSQL, opts.IncludeDrops)
 					writeStr(diffSQL + "\n\n")
 					secStmts += diffStmts
 					secWarns = append(secWarns, diffWarns...)
@@ -425,6 +418,10 @@ func buildDropStatement(dialect string, item DriftItem) string {
 		kw = strings.ToUpper(string(item.Type))
 	}
 	if dialect == config.DialectPostgres {
+		if item.Type == ddl.TypeTrigger && item.Signature != "" {
+			return fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s.%s;",
+				ddl.QuotePGIdent(item.Name), ddl.QuotePGIdent(item.Schema), ddl.QuotePGIdent(item.Signature))
+		}
 		if item.Type == ddl.TypeTrigger {
 			return fmt.Sprintf("-- DROP TRIGGER IF EXISTS %s ON <table_name>;", item.Name)
 		}
@@ -448,31 +445,82 @@ func commentBlock(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// buildTableMigrationWithPrev performs a best-effort column-level diff against git HEAD.
-// Uses pre-fetched HEAD content when available (from batched `git cat-file --batch`).
-func buildTableMigrationWithPrev(
-	ctx context.Context,
-	repoPath string,
-	head HEADReader,
-	cachedPrev string,
-	hasCached bool,
+// loadTableBaselines finds the version to diff each modified table against. The last synced DB
+// snapshot is preferred; HEAD is only a fallback because it may already contain the change that
+// still has to be deployed.
+func loadTableBaselines(ctx context.Context, repoPath string, cfg config.TeamConfig, head HEADReader, items []DriftItem) map[string]tableBaseline {
+	out := map[string]tableBaseline{}
+	if head == nil {
+		return out
+	}
+	var tables []DriftItem
+	pathsByOID := map[string][]string{}
+	var oids []string
+	for _, item := range items {
+		if item.Kind != DriftModified || item.Type != ddl.TypeTable {
+			continue
+		}
+		tables = append(tables, item)
+		if item.SnapshotOID != "" {
+			if pathsByOID[item.SnapshotOID] == nil {
+				oids = append(oids, item.SnapshotOID)
+			}
+			pathsByOID[item.SnapshotOID] = append(pathsByOID[item.SnapshotOID], item.Path)
+		}
+	}
+	if sr, ok := head.(SnapshotReader); ok && len(oids) > 0 {
+		_ = sr.ReadBlobsByOID(ctx, repoPath, oids, func(oid string, data []byte) {
+			for _, p := range pathsByOID[oid] {
+				out[p] = tableBaseline{sql: string(data), fromDB: true}
+			}
+		})
+	}
+
+	expected := map[string]string{}
+	var missing []string
+	for _, item := range tables {
+		if _, ok := out[item.Path]; !ok {
+			missing = append(missing, item.Path)
+			expected[item.Path] = item.ExpectedHash
+		}
+	}
+	if len(missing) == 0 {
+		return out
+	}
+	add := func(relPath, content string) {
+		norm := ddl.NormalizeDDL(content, cfg.Dialect, ddl.TypeTable, cfg.Normalization)
+		out[relPath] = tableBaseline{sql: content, fromDB: expected[relPath] != "" && ddl.HashDDL(norm) == expected[relPath]}
+	}
+	if br, ok := head.(BatchHEADReader); ok {
+		if br.ReadHEADBlobs(ctx, repoPath, missing, func(relPath string, data []byte) { add(relPath, string(data)) }) == nil {
+			return out
+		}
+	}
+	for _, p := range missing {
+		if s, err := head.ShowFileAtHEAD(ctx, repoPath, p); err == nil {
+			add(p, s)
+		}
+	}
+	return out
+}
+
+// buildTableMigration performs a best-effort column-level diff against the baseline.
+func buildTableMigration(
+	base tableBaseline,
 	dialect string,
 	item DriftItem,
 	curSQL string,
 	includeDrops bool,
 ) (sqlOut string, stmtCount int, warnings []string, hasDestructive bool) {
 	fq := qualifyObject(item.Schema, item.Name)
-	prevSQL := cachedPrev
-	if !hasCached && head != nil {
-		if s, err := head.ShowFileAtHEAD(ctx, repoPath, item.Path); err == nil {
-			prevSQL = s
-		}
+	if !base.fromDB {
+		warnings = append(warnings, fmt.Sprintf("Table %s: the last synced DB version is not in Git, so it was compared with git HEAD. Changes that are already committed are NOT in this script; compare with the database before running.", item.Path))
 	}
-	oldCols, oldOK := parseTableColumns(prevSQL)
+	oldCols, oldOK := parseTableColumns(base.sql)
 	newCols, newOK := parseTableColumns(curSQL)
 	if !oldOK || !newOK {
-		warnings = append(warnings, fmt.Sprintf("Could not auto-diff table %s against git HEAD; manual ALTER TABLE review required.", item.Path))
-		return "-- [REVIEW] Could not compute structural diff vs HEAD. Reference DDL:\n" +
+		warnings = append(warnings, fmt.Sprintf("Could not auto-diff table %s; manual ALTER TABLE review required.", item.Path))
+		return "-- [REVIEW] Could not compute a structural diff. Reference DDL:\n" +
 			commentBlock(formatDeployStatement(curSQL, dialect, item.Type, false)), 0, warnings, false
 	}
 
@@ -492,6 +540,10 @@ func buildTableMigrationWithPrev(
 	}
 
 	if len(addedNames) == 0 && len(droppedNames) == 0 && len(changedNames) == 0 {
+		if !base.fromDB {
+			return "-- [REVIEW] No column difference with git HEAD, but the table differs from the database. Reference DDL:\n" +
+				commentBlock(formatDeployStatement(curSQL, dialect, item.Type, false)), 0, warnings, false
+		}
 		warnings = append(warnings, fmt.Sprintf("Table %s changed outside column definitions (constraints/comments/options). Review manually.", item.Path))
 		return "-- [REVIEW] Change detected outside column list (constraints, comments, or table options).\n" +
 			commentBlock(formatDeployStatement(curSQL, dialect, item.Type, false)), 0, warnings, false

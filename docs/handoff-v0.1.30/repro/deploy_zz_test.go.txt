@@ -1,0 +1,20 @@
+package deploy
+import ("testing";"context";"strings";"github.com/ngods/dbsync-dbx/internal/config";"github.com/ngods/dbsync-dbx/internal/ddl")
+func TestZCommittedTable(t *testing.T){
+ repo:=t.TempDir(); cfg:=config.DefaultTeamConfig(config.DialectPostgres)
+ ws:=config.WorkspaceMapping{ID:"w",Dialect:"postgres",RepoPath:repo}
+ cur:="CREATE TABLE public.t (\n  id integer,\n  email text\n);\n"
+ writeTestFile(t,repo,"public/tables/t.sql",cur)
+ p:=BuildDeployPreview(context.Background(),ws,cfg,fakeHEAD{map[string]string{"public/tables/t.sql":cur}},[]DriftItem{{Path:"public/tables/t.sql",Schema:"public",Type:ddl.TypeTable,Name:"t",Kind:DriftModified}},PreviewOptions{})
+ t.Logf("COMMITTED: stmts=%d hasALTER=%v\n%s",p.StatementCount,strings.Contains(p.SQL,"ALTER TABLE"),p.SQL)
+}
+func TestZDropQuote(t *testing.T){
+ t.Log(buildDropStatement("postgres",DriftItem{Schema:"public",Name:"Users",Type:ddl.TypeTable}))
+ t.Log(buildDropStatement("postgres",DriftItem{Schema:"public",Name:"f",Key:"db.public/functions/f(a integer)",Type:ddl.TypeFunction}))
+}
+func TestZMultiDB(t *testing.T){
+ repo:=t.TempDir(); cfg:=config.DefaultTeamConfig(config.DialectPostgres); cfg.Databases=[]string{"a","b"}
+ writeTestFile(t,repo,"a/public/views/v.sql","CREATE VIEW public.v AS SELECT 1;\n");writeTestFile(t,repo,"b/public/views/v.sql","CREATE VIEW public.v AS SELECT 2;\n")
+ p:=BuildDeployPreview(context.Background(),config.WorkspaceMapping{RepoPath:repo},cfg,fakeHEAD{},[]DriftItem{{Path:"a/public/views/v.sql",Database:"a",Schema:"public",Type:ddl.TypeView,Name:"v",Kind:DriftModified},{Path:"b/public/views/v.sql",Database:"b",Schema:"public",Type:ddl.TypeView,Name:"v",Kind:DriftModified}},PreviewOptions{WrapTransaction:true})
+ t.Logf("%v\n%s",p.Warnings,p.SQL)
+}

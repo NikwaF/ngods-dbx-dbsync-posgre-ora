@@ -24,7 +24,7 @@ import (
 
 const (
 	pluginID      = "io.ngods.dbsync"
-	pluginVersion = "0.1.29"
+	pluginVersion = "0.1.30"
 )
 
 type plugin struct {
@@ -430,12 +430,7 @@ func (p *plugin) Handle(
 		if !ok {
 			return map[string]any{"step": nil}, nil
 		}
-		ref := ddl.ObjectRef{
-			Database: dbName,
-			Schema:   req.Parsed.Schema,
-			Type:     req.Parsed.Type,
-			Name:     req.Parsed.Name,
-		}
+		ref := req.Parsed.Ref(dbName)
 		return map[string]any{"step": vp.BuildVerifyExistsQuery(dbName, ref)}, nil
 
 	case "dbsync/apply/dropIfMissing":
@@ -456,12 +451,7 @@ func (p *plugin) Handle(
 		if dbName == "" {
 			dbName = ws.DefaultDatabase
 		}
-		ref := ddl.ObjectRef{
-			Database: dbName,
-			Schema:   req.Parsed.Schema,
-			Type:     req.Parsed.Type,
-			Name:     req.Parsed.Name,
-		}
+		ref := req.Parsed.Ref(dbName)
 		origin := req.Origin
 		if strings.TrimSpace(origin) == "" {
 			origin = dbsync.OriginRealtime
@@ -504,7 +494,7 @@ func (p *plugin) Handle(
 			obsDB = ws.DefaultDatabase
 		}
 		defSchema := resolveDefaultSchema(cfg, obsDB, req.Schema)
-		parsed := ddl.ParseDDLStatement(req.SQL, defSchema)
+		parsed := parseDDL(cfg, req.SQL, defSchema)
 		if parsed == nil {
 			return map[string]any{"matched": false}, nil
 		}
@@ -715,6 +705,25 @@ func (p *plugin) Handle(
 			return nil, perr
 		}
 		report, err := p.engine.FinalizeSessionWithOrigin(ws, cfg, req.Database, req.Complete, req.Origin)
+		if err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
+		return report, nil
+
+	case "dbsync/apply/confirmDeletes":
+		var req struct {
+			WorkspaceID string `json:"workspaceId"`
+			Database    string `json:"database"`
+			Token       string `json:"token"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil || req.WorkspaceID == "" || req.Token == "" {
+			return nil, dbxpluginsdk.NewError(-32602, "workspaceId and token are required")
+		}
+		ws, cfg, _, perr := p.loadContext(req.WorkspaceID)
+		if perr != nil {
+			return nil, perr
+		}
+		report, err := p.engine.ConfirmPendingDeletes(ws, cfg, req.Database, req.Token)
 		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
@@ -957,7 +966,12 @@ func (p *plugin) Handle(
 		if perr != nil {
 			return nil, perr
 		}
-		if err := p.git.Discard(context.Background(), ws.RepoPath, req.Paths, req.Untracked); err != nil {
+		ctx := context.Background()
+		var localVersion map[string]bool
+		if !req.Untracked {
+			localVersion = p.stagedLocalEdits(ctx, ws, req.Paths)
+		}
+		if err := p.git.Discard(ctx, ws.RepoPath, req.Paths, req.Untracked); err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
 		discardSet := make(map[string]bool, len(req.Paths))
@@ -969,7 +983,9 @@ func (p *plugin) Handle(
 				untrackedSet[norm] = true
 			}
 		}
-		_ = p.engine.InvalidateDiscardedExternal(ws.ID, discardSet, untrackedSet)
+		if _, err := p.engine.InvalidateDiscardedExternal(ws, discardSet, untrackedSet, localVersion); err != nil {
+			return nil, dbxpluginsdk.NewError(-32000, err.Error())
+		}
 		return map[string]any{"ok": true}, nil
 
 	case "dbsync/git/discardExternal":
@@ -1022,7 +1038,8 @@ func (p *plugin) Handle(
 				return nil, dbxpluginsdk.NewError(-32000, err.Error())
 			}
 		}
-		if err := p.engine.InvalidateDiscardedExternal(ws.ID, discardSet, untrackedSet); err != nil {
+		discarded, err := p.engine.InvalidateDiscardedExternal(ws, discardSet, untrackedSet, nil)
+		if err != nil {
 			return nil, dbxpluginsdk.NewError(-32000, err.Error())
 		}
 		res := map[string]any{
@@ -1037,6 +1054,9 @@ func (p *plugin) Handle(
 			} else {
 				res["pulled"] = true
 				res["pullMessage"] = out
+				if err := p.engine.ReconcilePulled(ws, discarded); err != nil {
+					return nil, dbxpluginsdk.NewError(-32000, err.Error())
+				}
 			}
 		}
 		return res, nil
@@ -1723,6 +1743,30 @@ func (p *plugin) annotateGitStatus(ctx context.Context, ws config.WorkspaceMappi
 	}
 }
 
+// stagedLocalEdits returns the paths where a discard brings back a staged local edit made on top
+// of an External DB Update, instead of a version that came from the DB.
+func (p *plugin) stagedLocalEdits(ctx context.Context, ws config.WorkspaceMapping, paths []string) map[string]bool {
+	norm := make([]string, len(paths))
+	for i, rel := range paths {
+		norm[i] = filepath.ToSlash(rel)
+	}
+	edited, err := p.engine.LocalEditsOnExternal(ws, norm)
+	if err != nil || len(edited) == 0 {
+		return nil
+	}
+	staged, _, err := p.git.StagedChanges(ctx, ws.RepoPath)
+	if err != nil {
+		return edited // unknown: keep every baseline rather than risk overwriting an edit
+	}
+	out := map[string]bool{}
+	for _, ch := range staged {
+		if edited[ch.Path] {
+			out[ch.Path] = true
+		}
+	}
+	return out
+}
+
 func pickCommitSuggestionTargets(st *gitpkg.RepoStatus) []gitpkg.FileChange {
 	if len(st.Staged) > 0 {
 		return st.Staged
@@ -1847,6 +1891,14 @@ func resolveDefaultSchema(cfg config.TeamConfig, database, obsSchema string) str
 	return "public"
 }
 
+func parseDDL(cfg config.TeamConfig, sqlText, defaultSchema string) *ddl.ParsedDDL {
+	parsed := ddl.ParseDDLStatement(sqlText, defaultSchema)
+	if parsed != nil && cfg.Dialect == config.DialectPostgres {
+		parsed.ResolvePGTrigger(sqlText)
+	}
+	return parsed
+}
+
 func (p *plugin) handleObservation(params json.RawMessage) {
 	var obs struct {
 		ID           uint64 `json:"id"`
@@ -1894,7 +1946,7 @@ func (p *plugin) handleObservation(params json.RawMessage) {
 			obsDB = ws.DefaultDatabase
 		}
 		defSchema := resolveDefaultSchema(cfg, obsDB, obsSchema)
-		parsed := ddl.ParseDDLStatement(obs.Payload.SQL, defSchema)
+		parsed := parseDDL(cfg, obs.Payload.SQL, defSchema)
 		if parsed == nil {
 			continue
 		}

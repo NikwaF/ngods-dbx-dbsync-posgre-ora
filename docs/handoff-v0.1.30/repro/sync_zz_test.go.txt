@@ -1,0 +1,44 @@
+package sync
+import ("testing";"os";"fmt";"path/filepath";"strings";"github.com/ngods/dbsync-dbx/internal/config";"github.com/ngods/dbsync-dbx/internal/ddl";"github.com/ngods/dbsync-dbx/internal/state")
+func mk(t *testing.T)(*Engine,config.WorkspaceMapping,config.TeamConfig,*state.Store){
+ s,err:=state.NewStore(t.TempDir()); if err!=nil{t.Fatal(err)}
+ return NewEngine(s,nil),config.WorkspaceMapping{ID:"w",Dialect:"postgres",RepoPath:t.TempDir(),DefaultDatabase:"db"},config.DefaultTeamConfig(config.DialectPostgres),s}
+func TestZEmptyFP(t *testing.T){
+ e,ws,cfg,_:=mk(t); var o []ddl.SchemaObject
+ for i:=0;i<50;i++{o=append(o,buildSchemaObject("db","public",ddl.TypeView,fmt.Sprintf("v%d",i),"","CREATE VIEW x AS SELECT 1;","f"))}
+ if _,err:=e.ApplySnapshot(ws,cfg,o,false,true);err!=nil{t.Fatal(err)}
+ e.BeginSession("w","db"); e.ResetFingerprintBuffer("w","db"); e.ComputeFingerprintDiff("w","db",cfg,true)
+ r,err:=e.FinalizeSession(ws,cfg,"db",true); t.Logf("EMPTY: deleted=%d skipped=%v err=%v",len(r.Deleted),r.SkippedDelete,err)
+}
+func TestZPartial(t *testing.T){
+ e,ws,cfg,_:=mk(t); var o []ddl.SchemaObject
+ for i:=0;i<50;i++{o=append(o,buildSchemaObject("db","public",ddl.TypeView,fmt.Sprintf("v%d",i),"","CREATE VIEW x AS SELECT 1;","f"))}
+ e.ApplySnapshot(ws,cfg,o,false,true); e.BeginSession("w","db"); e.RecordSeen("w","db",[]string{o[0].Ref.Key()})
+ r,_:=e.FinalizeSession(ws,cfg,"db",true); t.Logf("PARTIAL: deleted=%d of 50 skipped=%v",len(r.Deleted),r.SkippedDelete)
+}
+func TestZTrigger(t *testing.T){
+ e,ws,cfg,_:=mk(t); p:=&PostgresPlanner{}
+ objs,_,_:=p.ParseObjects(cfg,"db",[]QueryResult{{StepID:"pg_triggers",Rows:[][]any{{"public","trg_upd","CREATE TRIGGER trg_upd BEFORE UPDATE ON a EXECUTE FUNCTION f()"},{"public","trg_upd","CREATE TRIGGER trg_upd BEFORE UPDATE ON b EXECUTE FUNCTION f()"}}}})
+ e.ApplySnapshot(ws,cfg,objs,false,true)
+ m,_:=filepath.Glob(ws.RepoPath+"/public/triggers/*"); t.Logf("TRIGGER: db=2 files=%d",len(m)); for _,f:=range m{b,_:=os.ReadFile(f);t.Log(string(b))}
+}
+func TestZWriteFail(t *testing.T){
+ e,ws,cfg,s:=mk(t)
+ a:=buildSchemaObject("db","public",ddl.TypeView,"v","","CREATE VIEW v AS SELECT 1;","f1"); e.ApplySnapshot(ws,cfg,[]ddl.SchemaObject{a},false,true)
+ f:=filepath.Join(ws.RepoPath,"public/views/v.sql"); os.Chmod(f,0444)
+ b:=buildSchemaObject("db","public",ddl.TypeView,"v","","CREATE VIEW v AS SELECT 2;","f2"); _,err:=e.ApplySnapshot(ws,cfg,[]ddl.SchemaObject{b},false,true); t.Log("write err:",err); os.Chmod(f,0644)
+ st,_:=s.LoadState("w"); for _,x:=range st.Objects{t.Log("state fp after failure:",x.Fingerprint)}
+ e.ResetFingerprintBuffer("w","db"); e.PushFingerprints("w","db",[]ddl.ObjectFingerprint{{Ref:b.Ref,Fingerprint:"f2"}}); ch,_,_:=e.ComputeFingerprintDiff("w","db",cfg,true); d,_:=os.ReadFile(f)
+ t.Logf("WRITEFAIL: next sync changed=%d disk=%q",len(ch),d)
+}
+func TestZOra(t *testing.T){
+ o:=&OraclePlanner{}; cfg:=config.DefaultTeamConfig(config.DialectOracle)
+ objs,_,_:=o.ParseObjects(cfg,"db",[]QueryResult{{StepID:"ora_columns",Rows:[][]any{{"HR","T","ID","NUMBER","22",nil,nil,"N",nil,"1",nil,nil},{"HR","T","LOGGING_LEVEL","VARCHAR2","200",nil,nil,"Y",nil,"2",nil,"C"},{"HR","T","COMPRESS_TYPE","VARCHAR2","10",nil,nil,"Y",nil,"3",nil,"B"}}}})
+ for _,x:=range objs{t.Log("ORA:\n"+ddl.NormalizeDDL(x.DDL,"oracle",x.Ref.Type,cfg.Normalization))}
+}
+func TestZParse(t *testing.T){
+ for _,q:=range []string{"CREATE TABLE MyTable (id int)","ALTER TABLE public.a RENAME TO b","CREATE INDEX i1 ON sales.orders(id)","DROP TABLE a, b","CREATE VIEW v1 AS SELECT 1; CREATE VIEW v2 AS SELECT 2","DO $$ BEGIN EXECUTE 'CREATE TABLE z(i int)'; END $$","CREATE FOREIGN TABLE ft (i int) SERVER s","CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON a EXECUTE FUNCTION f()","CREATE OR REPLACE RECURSIVE VIEW rv(n) AS SELECT 1"}{t.Logf("%-60s => %+v",q,ddl.ParseDDLStatement(q,"public"))}
+}
+func TestZCase(t *testing.T){
+ a:=ddl.RelativePath(ddl.ObjectRef{Schema:"public",Type:ddl.TypeTable,Name:"Users"},"",false,false,true);b:=ddl.RelativePath(ddl.ObjectRef{Schema:"public",Type:ddl.TypeTable,Name:"users"},"",false,false,true); t.Log("CASE same path:",a==b,strings.ToLower(a))
+}

@@ -10,6 +10,7 @@
     chunkPathsByBytes,
     invoke,
     listConnections,
+    confirmPendingDelete,
     runHostSync,
     runTargetedSync,
     summarizeCommitWithAI,
@@ -19,8 +20,10 @@
     type GitStatusResponse,
     type LockfileSummary,
     type PendingDDLEvent,
+    type PendingDelete,
     type RepoStatus,
     type SyncLogEntry,
+    type SyncReport,
     type TeamConfig,
     type WorkspaceMapping,
   } from "./lib/api";
@@ -994,6 +997,14 @@
     void handleRealtimeDDL(activeWorkspace, teamConfig, batch);
   }
 
+  /** Processes DDL events that arrived while a sync was running. */
+  function flushRealtimeQueue() {
+    if (realtimeQueue.length === 0 || !activeWorkspace || !teamConfig) return;
+    const nextBatch = realtimeQueue;
+    realtimeQueue = [];
+    void handleRealtimeDDL(activeWorkspace, teamConfig, nextBatch);
+  }
+
   async function handleRealtimeDDL(
     ws: WorkspaceMapping,
     cfg: TeamConfig,
@@ -1020,6 +1031,8 @@
         message: `Auto-sync done: +${rep.added.length} ~${rep.updated.length} -${rep.deleted.length} (${rep.unchanged} unchanged)`,
         elapsedMs: rep.durationMs,
       });
+      logFailedFiles(ws, rep);
+      if (rep.pendingDeletes?.length) handlePendingDeletes(ws, rep.pendingDeletes, true);
       if (total > 0) {
         showToast(`Auto-synced ${total} object(s) in ${rep.durationMs}ms`);
         await refreshGitStatus(true);
@@ -1035,16 +1048,86 @@
       syncing = false;
       syncProgress = "";
       syncPercent = 0;
-      if (realtimeQueue.length > 0 && activeWorkspace && teamConfig) {
-        const nextBatch = realtimeQueue;
-        realtimeQueue = [];
-        void handleRealtimeDDL(activeWorkspace, teamConfig, nextBatch);
-      }
+      flushRealtimeQueue();
     }
+  }
+
+  function logFailedFiles(ws: WorkspaceMapping, rep: SyncReport) {
+    if (!rep.failed?.length) return;
+    for (const f of rep.failed.slice(0, 10)) {
+      appendLog({ level: "err", scope: `${ws.name} · file`, message: `${f.path}: ${f.error}` });
+    }
+    appendLog({
+      level: "warn",
+      scope: `${ws.name} · file`,
+      message: `${rep.failed.length} file(s) could not be updated on disk; the next sync retries them.`,
+    });
+  }
+
+  // Background polling must not reopen or repeat the same warning on every tick.
+  let announcedDeletes = "";
+
+  function handlePendingDeletes(ws: WorkspaceMapping, pending: PendingDelete[], silent: boolean) {
+    const total = pending.reduce((n, p) => n + p.count, 0);
+    const signature = `${ws.id}:${pending.map((p) => p.token).join(",")}`;
+    if (silent) {
+      if (announcedDeletes !== signature) {
+        showToast(`${total.toLocaleString()} object(s) not found in the DB. Run Sync Now to review.`, "warn");
+      }
+      announcedDeletes = signature;
+      return;
+    }
+    announcedDeletes = signature;
+    const why: Record<PendingDelete["reason"], string> = {
+      no_match:
+        "None of the tracked objects were found. This usually means a wrong connection, an empty schema filter or missing privileges.",
+      mass_delete: "This is an unusually large share of the tracked objects. Check the connection and schema filter first.",
+      oracle_visibility:
+        "Oracle hides objects when a grant is revoked, so they may still exist. Confirm only if they were really dropped.",
+    };
+    const parts = pending.map((p) => {
+      const names = p.sample.slice(0, 8).join("\n");
+      const more = p.count > 8 ? `\n… and ${(p.count - 8).toLocaleString()} more` : "";
+      return `${p.database || "(default)"}: ${p.count.toLocaleString()} of ${p.tracked.toLocaleString()} object(s) not found.\n${why[p.reason]}\n\n${names}${more}`;
+    });
+    confirmState = {
+      open: true,
+      title: `Delete ${total.toLocaleString()} local file(s)?`,
+      message: `${parts.join("\n\n")}\n\nNothing has been deleted yet. Files you edited locally are kept as conflicts.`,
+      confirmLabel: `Delete ${total.toLocaleString()} file(s)`,
+      danger: true,
+      action: async () => {
+        confirmState.open = false;
+        if (syncing) {
+          showToast("A sync is running. Run Sync Now again to review the deletions.", "warn");
+          return;
+        }
+        syncing = true;
+        syncProgress = "Deleting dropped objects…";
+        try {
+          let deleted = 0;
+          for (const p of pending) {
+            const rep = await confirmPendingDelete(ws.id, p);
+            deleted += rep.deleted.length;
+            logFailedFiles(ws, rep);
+          }
+          appendLog({ level: "ok", scope: `${ws.name} · delete`, message: `Deleted ${deleted} confirmed file(s)` });
+          showToast(`Deleted ${deleted.toLocaleString()} file(s)`);
+          if (activeWorkspace?.id === ws.id) await refreshGitStatus(true);
+        } catch (e) {
+          showToast(`Delete failed: ${e}`, "err");
+        } finally {
+          syncing = false;
+          syncProgress = "";
+          flushRealtimeQueue();
+        }
+      },
+    };
   }
 
   async function handleSyncNow(silent = false) {
     if (!activeWorkspace || !teamConfig || syncing) return;
+    const syncedWs = activeWorkspace;
     syncing = true;
     syncCancelRequested = false;
     syncProgress = "Starting sync…";
@@ -1073,6 +1156,7 @@
         rep.added.length ? `+${rep.added.length}` : "",
         rep.updated.length ? `~${rep.updated.length}` : "",
         rep.deleted.length ? `-${rep.deleted.length}` : "",
+        rep.renamed ? `${rep.renamed} renamed` : "",
         rep.conflicts?.length ? `${rep.conflicts.length} conflict` : "",
       ].filter(Boolean);
       if (rep.conflicts?.length) {
@@ -1083,16 +1167,22 @@
         });
       }
       if (!silent || parts.length > 0) {
-        const suffix = rep.skippedDelete ? " (delete guard active)" : "";
+        const suffix = rep.failed?.length
+          ? ` (${rep.failed.length} file(s) failed, see log)`
+          : rep.skippedDelete
+            ? " (delete guard active)"
+            : "";
         const secs = rep.durationMs >= 1000 ? `${(rep.durationMs / 1000).toFixed(1)}s` : `${rep.durationMs}ms`;
         showToast(
           parts.length
             ? `Synced ${parts.join(" ")} in ${secs}${suffix}`
             : `Up to date (${rep.unchanged.toLocaleString()} unchanged, ${secs})${suffix}`,
-          rep.conflicts?.length || rep.skippedDelete ? "warn" : "ok",
+          rep.conflicts?.length || rep.skippedDelete || rep.failed?.length ? "warn" : "ok",
         );
       }
+      logFailedFiles(syncedWs, rep);
       await refreshGitStatus(true);
+      if (rep.pendingDeletes?.length) handlePendingDeletes(syncedWs, rep.pendingDeletes, silent);
     } catch (e) {
       logOpen = true;
       showToast(`Sync failed: ${e}`, "err");
@@ -1101,11 +1191,7 @@
       syncCancelRequested = false;
       syncProgress = "";
       syncPercent = 0;
-      if (realtimeQueue.length > 0 && activeWorkspace && teamConfig) {
-        const nextBatch = realtimeQueue;
-        realtimeQueue = [];
-        void handleRealtimeDDL(activeWorkspace, teamConfig, nextBatch);
-      }
+      flushRealtimeQueue();
     }
   }
 
@@ -1208,17 +1294,8 @@
         try {
           const tracked = unstaged.filter((c) => !c.untracked).map((c) => c.path);
           const untracked = unstaged.filter((c) => c.untracked).map((c) => c.path);
-          for (const chunk of chunkPathsByBytes(tracked, 150_000)) {
-            await invoke(
-              "dbsync/git/discard",
-              {
-                workspaceId: activeWorkspace!.id,
-                paths: chunk,
-                untracked: false,
-              },
-              120000,
-            );
-          }
+          // New files first: when an object was renamed, its old file can only be tracked again
+          // once the new one is gone.
           for (const chunk of chunkPathsByBytes(untracked, 150_000)) {
             await invoke(
               "dbsync/git/discard",
@@ -1226,6 +1303,17 @@
                 workspaceId: activeWorkspace!.id,
                 paths: chunk,
                 untracked: true,
+              },
+              120000,
+            );
+          }
+          for (const chunk of chunkPathsByBytes(tracked, 150_000)) {
+            await invoke(
+              "dbsync/git/discard",
+              {
+                workspaceId: activeWorkspace!.id,
+                paths: chunk,
+                untracked: false,
               },
               120000,
             );
@@ -1294,6 +1382,8 @@
 
   function conflictTooltip(reason?: string): string {
     if (reason === "dropped_in_db") return "Conflict: dropped in DB while edited locally (kept local file)";
+    if (reason === "renamed_file")
+      return "Conflict: this trigger now lives in <table>__<trigger>.sql, but the old file has a local edit (kept). Deploy or discard the edit; the next sync then removes the old file.";
     if (reason === "added_in_both") return "Conflict: added both locally and in DB (kept local file)";
     return "Conflict: modified both in My Changeset and in DB (kept local file)";
   }

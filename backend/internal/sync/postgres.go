@@ -41,6 +41,8 @@ func (p *PostgresPlanner) BuildFingerprintQuery(_ config.TeamConfig, _ string, _
 
 // BuildFingerprintSteps returns lightweight per-type MD5 fingerprint queries so Sync Now
 // only fetches full DDL for objects that actually changed or are new.
+// The '|r2' suffix is ddl.FingerprintRev: only objects mentioning "tablespace" can have been
+// damaged by older versions, so only those are fetched once more.
 func (p *PostgresPlanner) BuildFingerprintSteps(cfg config.TeamConfig, database string, schemas []string) []QueryStep {
 	if len(schemas) == 0 {
 		return nil
@@ -54,7 +56,7 @@ func (p *PostgresPlanner) BuildFingerprintSteps(cfg config.TeamConfig, database 
 			Purpose:  "fingerprints:tables",
 			Database: database,
 			SQL: fmt.Sprintf(`SELECT n.nspname, 'tables'::text AS obj_type, c.relname, ''::text AS obj_sig,
-md5(COALESCE(cols.h, '') || '|' || COALESCE(cons.h, '') || '|' || COALESCE(d.description, '')) AS fp
+md5(COALESCE(cols.h, '') || '|' || COALESCE(cons.h, '') || '|' || COALESCE(d.description, '')) || CASE WHEN cols.h ILIKE '%%tablespace%%' THEN '|r2' ELSE '' END AS fp
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN (
@@ -88,9 +90,10 @@ ORDER BY n.nspname, c.relname`, inSchemas, inSchemas, inSchemas),
 			Purpose:  "fingerprints:views",
 			Database: database,
 			SQL: fmt.Sprintf(`SELECT n.nspname, 'views'::text AS obj_type, c.relname, ''::text AS obj_sig,
-md5(COALESCE(pg_get_viewdef(c.oid, true), '')) AS fp
+md5(COALESCE(v.def, '')) || CASE WHEN v.def ILIKE '%%tablespace%%' THEN '|r2' ELSE '' END AS fp
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL (SELECT pg_get_viewdef(c.oid, true) AS def OFFSET 0) v
 WHERE c.relkind = 'v' AND n.nspname IN (%s)
 ORDER BY n.nspname, c.relname`, inSchemas),
 			MaxRows: 5000,
@@ -103,9 +106,10 @@ ORDER BY n.nspname, c.relname`, inSchemas),
 			Purpose:  "fingerprints:matviews",
 			Database: database,
 			SQL: fmt.Sprintf(`SELECT n.nspname, 'materialized_views'::text AS obj_type, c.relname, ''::text AS obj_sig,
-md5(COALESCE(pg_get_viewdef(c.oid, true), '')) AS fp
+md5(COALESCE(v.def, '')) || CASE WHEN v.def ILIKE '%%tablespace%%' THEN '|r2' ELSE '' END AS fp
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL (SELECT pg_get_viewdef(c.oid, true) AS def OFFSET 0) v
 WHERE c.relkind = 'm' AND n.nspname IN (%s)
 ORDER BY n.nspname, c.relname`, inSchemas),
 			MaxRows: 5000,
@@ -139,13 +143,13 @@ ORDER BY n.nspname, i.relname`, inSchemas, implicitFilter),
 			ID:       "pg_fp_triggers",
 			Purpose:  "fingerprints:triggers",
 			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, 'triggers'::text AS obj_type, tg.tgname, ''::text AS obj_sig,
+			SQL: fmt.Sprintf(`SELECT n.nspname, 'triggers'::text AS obj_type, tg.tgname, c.relname AS obj_sig,
 md5(COALESCE(pg_get_triggerdef(tg.oid, true), '')) AS fp
 FROM pg_trigger tg
 JOIN pg_class c ON c.oid = tg.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE NOT tg.tgisinternal AND n.nspname IN (%s)
-ORDER BY n.nspname, tg.tgname`, inSchemas),
+ORDER BY n.nspname, tg.tgname, c.relname`, inSchemas),
 			MaxRows: 5000,
 		})
 	}
@@ -242,19 +246,23 @@ func (p *PostgresPlanner) BuildCatalogPlan(cfg config.TeamConfig, database strin
 }
 
 func (p *PostgresPlanner) buildSelectiveCatalogPlan(cfg config.TeamConfig, database string, changedRefs []ddl.ObjectRef) []QueryStep {
-	type pair struct{ schema, name string }
+	type pair struct{ schema, name, table string } // table is only set for triggers
 	byType := map[ddl.ObjectType][]pair{}
 	seen := map[string]bool{}
 	for _, ref := range changedRefs {
 		if ref.Schema == "" || ref.Name == "" {
 			continue
 		}
-		k := string(ref.Type) + "\x00" + ref.Schema + "\x00" + ref.Name
+		pr := pair{schema: ref.Schema, name: ref.Name}
+		if ref.Type == ddl.TypeTrigger {
+			pr.table = ref.Signature
+		}
+		k := string(ref.Type) + "\x00" + pr.schema + "\x00" + pr.name + "\x00" + pr.table
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
-		byType[ref.Type] = append(byType[ref.Type], pair{ref.Schema, ref.Name})
+		byType[ref.Type] = append(byType[ref.Type], pr)
 	}
 	chunkPairs := func(pairs []pair) [][]pair {
 		if len(pairs) == 0 {
@@ -279,6 +287,18 @@ func (p *PostgresPlanner) buildSelectiveCatalogPlan(cfg config.TeamConfig, datab
 			items[i] = "(" + sqlQuoteLiteral(pr.schema) + ", " + sqlQuoteLiteral(pr.name) + ")"
 		}
 		return fmt.Sprintf("(%s, %s) IN (%s)", colSchema, colName, strings.Join(items, ", "))
+	}
+
+	// The same trigger name is often used on many tables; fetch only the ones that changed.
+	triggerExpr := func(pairs []pair) string {
+		items := make([]string, len(pairs))
+		for i, pr := range pairs {
+			if pr.table == "" {
+				return tupleExpr("n.nspname", "tg.tgname", pairs)
+			}
+			items[i] = "(" + sqlInList([]string{pr.schema, pr.name, pr.table}) + ")"
+		}
+		return "(n.nspname, tg.tgname, c.relname) IN (" + strings.Join(items, ", ") + ")"
 	}
 
 	var steps []QueryStep
@@ -383,12 +403,12 @@ ORDER BY n.nspname, i.relname`, tupleExpr("n.nspname", "i.relname", batch), impl
 				ID:       "pg_triggers",
 				Purpose:  "triggers",
 				Database: database,
-				SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def
+				SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def, c.relname AS tbl
 FROM pg_trigger tg
 JOIN pg_class c ON c.oid = tg.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE NOT tg.tgisinternal AND %s
-ORDER BY n.nspname, tg.tgname`, tupleExpr("n.nspname", "tg.tgname", batch)),
+ORDER BY n.nspname, tg.tgname, c.relname`, triggerExpr(batch)),
 				MaxRows: 5000,
 			})
 		}
@@ -573,12 +593,12 @@ ORDER BY n.nspname, i.relname`, inSchemas, implicitFilter),
 			ID:       "pg_triggers",
 			Purpose:  "triggers",
 			Database: database,
-			SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def
+			SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def, c.relname AS tbl
 FROM pg_trigger tg
 JOIN pg_class c ON c.oid = tg.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE NOT tg.tgisinternal AND n.nspname IN (%s)
-ORDER BY n.nspname, tg.tgname`, inSchemas),
+ORDER BY n.nspname, tg.tgname, c.relname`, inSchemas),
 			MaxRows: 5000,
 		})
 	}
@@ -794,15 +814,20 @@ WHERE c.relkind = 'm' AND n.nspname = %s AND c.relname = %s`, sc, nm),
 			MaxRows: 10,
 		}}
 	case ddl.TypeTrigger:
+		onTable := ""
+		if parsed.Table != "" {
+			onTable = " AND c.relname = " + sqlQuoteLiteral(parsed.Table)
+		}
 		return []QueryStep{{
 			ID:       "pg_triggers",
 			Purpose:  "triggers",
 			Database: database,
 			Schema:   parsed.Schema,
-			SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def
+			SQL: fmt.Sprintf(`SELECT n.nspname, tg.tgname, pg_get_triggerdef(tg.oid, true) AS def, c.relname AS tbl
 FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE NOT tg.tgisinternal AND n.nspname = %s AND tg.tgname = %s`, sc, nm),
-			MaxRows: 20,
+WHERE NOT tg.tgisinternal AND n.nspname = %s AND tg.tgname = %s%s
+ORDER BY c.relname`, sc, nm, onTable),
+			MaxRows: 1000,
 		}}
 	default:
 		return p.BuildCatalogPlan(cfg, database, []string{parsed.Schema}, nil)
@@ -829,7 +854,11 @@ func (p *PostgresPlanner) BuildVerifyExistsQuery(database string, ref ddl.Object
 	case ddl.TypeSequence:
 		sql = fmt.Sprintf(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = %s AND c.relname = %s LIMIT 1`, sc, nm)
 	case ddl.TypeTrigger:
-		sql = fmt.Sprintf(`SELECT 1 FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT tg.tgisinternal AND n.nspname = %s AND tg.tgname = %s LIMIT 1`, sc, nm)
+		onTable := ""
+		if ref.Signature != "" {
+			onTable = " AND c.relname = " + sqlQuoteLiteral(ref.Signature)
+		}
+		sql = fmt.Sprintf(`SELECT 1 FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT tg.tgisinternal AND n.nspname = %s AND tg.tgname = %s%s LIMIT 1`, sc, nm, onTable)
 	case ddl.TypeFunction, ddl.TypeProcedure:
 		kind := "f"
 		if ref.Type == ddl.TypeProcedure {
@@ -1002,7 +1031,7 @@ func (p *PostgresPlanner) ParseObjects(cfg config.TeamConfig, database string, r
 				if !strings.HasSuffix(def, ";") {
 					def += ";"
 				}
-				objects = append(objects, buildSchemaObject(database, schema, ddl.TypeTrigger, name, "", def+"\n", ""))
+				objects = append(objects, buildSchemaObject(database, schema, ddl.TypeTrigger, name, strings.TrimSpace(cellString(row, 3)), def+"\n", ""))
 			}
 		case "pg_routines":
 			for _, row := range res.Rows {
@@ -1119,31 +1148,7 @@ func (p *PostgresPlanner) ParseObjects(cfg config.TeamConfig, database string, r
 	return objects, complete, nil
 }
 
-func pgQuoteIdent(ident string) string {
-	// Quote only when needed so generated DDL stays clean and readable.
-	if isSimplePGIdent(ident) {
-		return ident
-	}
-	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
-}
-
-func isSimplePGIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !(isLower || c == '_') {
-			return false
-		}
-		if !(isLower || isDigit || c == '_') {
-			return false
-		}
-	}
-	return true
-}
+func pgQuoteIdent(ident string) string { return ddl.QuotePGIdent(ident) }
 
 func buildSchemaObject(database, schema string, objType ddl.ObjectType, name, sig, rawDDL, fingerprint string) ddl.SchemaObject {
 	return ddl.SchemaObject{

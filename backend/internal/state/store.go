@@ -41,7 +41,9 @@ type ExternalEntry struct {
 	GitBlobSHA1  string `json:"gitBlobSha1,omitempty"` // Git blob SHA-1 OID of LF-normalized content for instant ls-files --stage checks
 	Deleted      bool   `json:"deleted,omitempty"`     // true when Sync Now deleted the file
 	ObjectKey    string `json:"objectKey,omitempty"`
-	UpdatedAtMs  int64  `json:"updatedAtMs"`
+	// Ref is only set for deleted files, whose object is no longer in the workspace state.
+	Ref         *ddl.ObjectRef `json:"ref,omitempty"`
+	UpdatedAtMs int64          `json:"updatedAtMs"`
 }
 
 // ConflictEntry records a file where local My Changeset edits conflicted with DB changes during Sync Now.
@@ -50,7 +52,7 @@ type ConflictEntry struct {
 	ObjectKey    string `json:"objectKey,omitempty"`
 	LocalHash    string `json:"localHash,omitempty"`
 	DBHash       string `json:"dbHash,omitempty"`
-	Reason       string `json:"reason"` // "modified_in_both" | "added_in_both" | "dropped_in_db"
+	Reason       string `json:"reason"` // "modified_in_both" | "added_in_both" | "dropped_in_db" | "renamed_file"
 	UpdatedAtMs  int64  `json:"updatedAtMs"`
 }
 

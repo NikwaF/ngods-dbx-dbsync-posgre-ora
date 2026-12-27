@@ -213,3 +213,39 @@ func TestSyncLockFileForStagedSelectiveCommit(t *testing.T) {
 		t.Fatalf("expected bootstrap lockfile creation, got updated=%v sum=%+v err=%v", updated, sum, err)
 	}
 }
+
+func TestLockMergeKeepsUpgradedFingerprint(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	mk := func(name, fp, hash string) TrackedObject {
+		return makeTracked("db", "HR", ddl.TypeTable, name, "", "HR/tables/"+name+".sql", fp, hash, "oid")
+	}
+	same, other, touched := mk("SAME", "f1", "h1"), mk("OTHER", "f2-new", "h2-new"), mk("TOUCHED", "f3", "h3")
+	if _, err := WriteLockFile(repo, "oracle", "db", map[string]TrackedObject{same.Key: same, other.Key: other, touched.Key: touched}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := store.LoadState("w")
+	st.Objects[same.Key] = mk("SAME", "f1"+ddl.FingerprintRev, "h1")
+	st.Objects[other.Key] = mk("OTHER", "f2"+ddl.FingerprintRev, "h2-old")
+	st.Objects[touched.Key] = touched
+	if _, _, _, err := store.HydrateOrMergeFromLock("w", repo, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Objects[same.Key].Fingerprint; got != "f1"+ddl.FingerprintRev {
+		t.Fatalf("same content must keep the upgraded fingerprint, got %q", got)
+	}
+	if got := st.Objects[other.Key].Fingerprint; got != "f2-new" {
+		t.Fatalf("different content must follow the lockfile, got %q", got)
+	}
+	// A later commit of any file upgrades the shared lockfile as well.
+	if _, _, err := store.SyncLockFileForStaged("w", repo, "oracle", "db", true, []StagedPathChange{{Path: touched.RelativePath, Status: "M"}}); err != nil {
+		t.Fatal(err)
+	}
+	lf, _, err := ReadLockFile(repo)
+	if err != nil || lf.Objects[same.Key].Fingerprint != "f1"+ddl.FingerprintRev {
+		t.Fatalf("lockfile not upgraded: %+v err=%v", lf.Objects[same.Key], err)
+	}
+}

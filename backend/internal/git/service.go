@@ -404,6 +404,12 @@ func (s *Service) ReadHEADBlobs(ctx context.Context, repoPath string, relPaths [
 	return s.readBlobsBatch(ctx, repoPath, "HEAD:", relPaths, fn)
 }
 
+// ReadBlobsByOID reads blobs by object id with a single `git cat-file --batch` process. Ids that
+// are not in the object database (content never staged or committed) are skipped.
+func (s *Service) ReadBlobsByOID(ctx context.Context, repoPath string, oids []string, fn func(oid string, data []byte)) error {
+	return s.readBlobsBatch(ctx, repoPath, "", oids, fn)
+}
+
 func (s *Service) readBlobsBatch(ctx context.Context, repoPath string, revPrefix string, relPaths []string, fn func(relPath string, data []byte)) error {
 	if len(relPaths) == 0 {
 		return nil

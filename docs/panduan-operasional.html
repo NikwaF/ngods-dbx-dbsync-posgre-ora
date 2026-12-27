@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Panduan operasional DB Git Sync</title>
+<meta name="claude:search" content="Panduan operasional plugin DB Git Sync dalam bahasa Indonesia: siklus kerja dari database ke file SQL, Git, dan deploy kembali ke database. Berisi diagram siklus, daftar gejala, diagram langkah untuk konflik, drop, pull gagal, rollback, serta perintah Git untuk audit riwayat objek. Tampilan biru kobalt dan putih, seperti runbook atau lembar data teknis.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b1020,#e9edfb);--mut:light-dark(#4b5470,#a3adcc);--zone:light-dark(#eef2ff,#131a30);--line:light-dark(#c9d3f5,#2a3558);--blue:#1240e0;--link:light-dark(#1240e0,#9db4ff);
+--base:light-dark(#dfe3ee,#2b3350);--db:light-dark(#1240e0,#5b7cff);--me:light-dark(#ffcf33,#ffcf33);--mix:light-dark(#0b1020,#e9edfb);--bad:light-dark(#c8102e,#ff7b8a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,"Segoe UI",sans-serif;font-weight:600;line-height:1.1;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,48px)}h2{font-size:clamp(25px,3.4vw,34px)}h3{font-size:20px;line-height:1.25}
+p{margin:0;max-width:68ch}a{color:var(--link)}
+.band{padding:clamp(28px,4vw,56px) max(16px,calc((100vw - 1240px)/2),4vw)}
+.zone{background:var(--zone)}
+.top{background:var(--blue);color:#fff}.top p{margin-top:12px;font-size:17px}
+.top svg{display:block;width:100%;height:auto;margin-top:26px}
+.top .tall{display:none}
+nav{background:var(--bg);border-bottom:1px solid var(--line);display:flex;gap:4px;padding:0 max(8px,calc((100vw - 1240px)/2),3vw)}
+nav a{padding:12px;text-decoration:none;font-weight:500;white-space:nowrap;font-size:15px}
+a:focus-visible,button:focus-visible{outline:3px solid var(--me);outline-offset:2px}
+.lead{margin-top:10px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:24px;margin-top:24px}
+.grid h3{margin-bottom:6px}
+ol,ul{margin:10px 0 0;padding-left:22px;max-width:70ch}li{margin:5px 0}
+.rules{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:20px 36px}
+.rules b{display:block;font:600 21px/1.2 "Space Grotesk",Inter,sans-serif;margin-bottom:4px}
+table{border-collapse:collapse;width:100%;margin-top:20px}
+td,th{text-align:left;vertical-align:top;padding:11px 14px 11px 0;border-bottom:1px solid var(--line)}
+th{font-weight:600}
+.tag{display:inline-block;font-weight:600;font-size:13px;padding:2px 8px;border-radius:4px;background:var(--base);white-space:nowrap}
+.tag.db{background:var(--db);color:#fff}.tag.me{background:var(--me);color:#0b1020}.tag.bad{background:var(--bad);color:light-dark(#fff,#0a0d18)}
+.day{list-style:none;padding:0;max-width:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:20px;margin-top:24px}
+.day li{margin:0;border-top:6px solid var(--blue);padding-top:12px}
+.day b:first-child{display:block;margin-bottom:4px}
+.find{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:0 32px;margin-top:18px;padding:0;list-style:none;max-width:none}
+.find li{margin:0;border-bottom:1px solid var(--line)}
+.find a{display:block;padding:11px 0;text-decoration:none}.find a:hover{text-decoration:underline}
+.case{padding-block:32px;border-top:1px solid var(--line)}
+.case:first-of-type{border-top:0}
+.case>p{margin-top:8px}.case>div+p,.case>table+p{margin-top:16px}
+.flow{margin-top:18px;overflow-x:auto}
+.flow table{margin:0;min-width:var(--w);table-layout:fixed}
+.flow th:first-child,.flow td:first-child{width:92px;font-weight:500;color:var(--mut);font-size:14px}
+.flow thead th{font-size:14px;line-height:1.35;border-bottom:2px solid var(--blue);vertical-align:bottom}
+.flow td{padding:8px 12px 8px 0;vertical-align:middle}
+.v{display:block;padding:7px 10px;border-radius:5px;font-size:14px;font-weight:600;line-height:1.25;background:var(--base)}
+.v.d{background:var(--db);color:#fff}.v.m{background:var(--me);color:#0b1020}.v.x{background:var(--mix);color:var(--bg)}
+.v.n{background:none;border:2px dashed var(--line);color:var(--mut)}
+.v.ch{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--ink)}
+.flow .st{font-size:14px;font-weight:600}.st.bad{color:var(--bad)}
+.flow th,.flow td{overflow-wrap:break-word}
+.key{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}.key .v{display:inline-block}
+.opt{display:grid;gap:26px;margin-top:20px}
+.warn{margin-top:16px;padding:14px 16px;background:light-dark(#fff3c4,#3a3110);border-radius:6px;max-width:78ch}
+.code{position:relative;margin-top:12px}
+pre{margin:0;padding:16px 88px 16px 16px;background:light-dark(#0b1020,#060914);color:#e9edfb;border-radius:6px;font:14px/1.6 "Cascadia Code",Consolas,ui-monospace,monospace;overflow-x:auto}
+.code button{position:absolute;top:7px;right:7px;min-height:44px;padding:0 14px;border:0;border-radius:5px;background:#2b3a78;color:#fff;font:500 14px Inter,sans-serif;cursor:pointer}
+code{font-family:"Cascadia Code",Consolas,ui-monospace,monospace;font-size:.92em;overflow-wrap:anywhere}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:28px 40px;margin-top:24px}
+.two h3{margin-bottom:4px}
+.scroll{overflow-x:auto}.scroll a{flex:none}
+@media(min-width:900px){.day{grid-template-columns:repeat(5,minmax(0,1fr))}nav{position:sticky;top:0;z-index:2}}
+@media(max-width:620px){.top .wide{display:none}.top .tall{display:block;max-width:420px}
+.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{border:0;padding:3px 0}}
+</style></head><body>
+
+<header class="band top">
+<h1>Panduan operasional DB Git Sync</h1>
+<p>Database, file SQL, dan Git dijaga tetap sama lewat satu putaran: ambil dari DB, simpan ke Git, kirim balik ke DB.</p>
+
+<svg class="wide" viewBox="0 0 1120 330" role="img" aria-label="Siklus: Sync Now membawa perubahan dari database ke file lokal, Commit ke Git lokal, Push ke remote tim. Pull membawa kembali, dan Deploy membuat skrip SQL yang dijalankan di DBX SQL Editor.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#fff"/></marker><marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#ffcf33"/></marker></defs>
+<g font-family="Space Grotesk,Inter,sans-serif" font-weight="600" font-size="19" fill="#0b1020" text-anchor="middle">
+<path d="M10 90v80c0 13 36 24 80 24s80-11 80-24V90z" fill="#fff"/><ellipse cx="90" cy="90" rx="80" ry="24" fill="#b9c8ff"/><text x="90" y="150">Database</text>
+<path d="M320 66h122l38 38v90H320z" fill="#fff"/><path d="M442 66v38h38z" fill="#b9c8ff"/><text x="400" y="143">File .sql</text><text x="400" y="167" font-size="14" font-weight="500">di laptopmu</text>
+<rect x="640" y="66" width="160" height="128" rx="8" fill="#fff"/><path d="M640 74a8 8 0 0 1 8-8h144a8 8 0 0 1 8 8v16H640z" fill="#b9c8ff"/><text x="720" y="143">Git lokal</text><text x="720" y="167" font-size="14" font-weight="500">riwayat commit</text>
+<rect x="950" y="66" width="160" height="128" rx="8" fill="#fff"/><path d="M950 74a8 8 0 0 1 8-8h144a8 8 0 0 1 8 8v16H950z" fill="#b9c8ff"/><text x="1030" y="143">Remote</text><text x="1030" y="167" font-size="14" font-weight="500">dipakai tim</text></g>
+<g stroke="#fff" stroke-width="3" fill="none" marker-end="url(#a)"><path d="M180 105H308"/><path d="M490 105H628"/><path d="M810 105H938"/></g>
+<path d="M950 160H812" stroke="#fff" stroke-width="3" fill="none" marker-end="url(#a)"/><path d="M640 160H492" stroke="#fff" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M400 202V270H90V204" stroke="#ffcf33" stroke-width="4" fill="none" marker-end="url(#b)"/>
+<g font-family="Inter,sans-serif" font-size="16" font-weight="600" fill="#fff" text-anchor="middle"><text x="244" y="92">Sync Now</text><text x="559" y="92">Commit</text><text x="874" y="92">Push</text><text x="881" y="184">Pull</text><text x="566" y="184">Pull</text></g>
+<rect x="142" y="246" width="206" height="48" rx="6" fill="#ffcf33"/><text x="245" y="276" text-anchor="middle" font-family="Inter,sans-serif" font-weight="600" font-size="16" fill="#0b1020">DBX SQL Editor</text>
+<text x="420" y="264" font-family="Inter,sans-serif" font-size="16" font-weight="600" fill="#ffcf33">Deploy: plugin membuat skripnya,</text><text x="420" y="286" font-family="Inter,sans-serif" font-size="16" font-weight="600" fill="#ffcf33">kamu yang menjalankannya</text></svg>
+
+<svg class="tall" viewBox="0 0 340 520" role="img" aria-label="Siklus vertikal: database, file lokal, Git lokal, remote; Deploy kembali ke database lewat DBX SQL Editor.">
+<g font-family="Space Grotesk,Inter,sans-serif" font-weight="600" font-size="18" fill="#0b1020" text-anchor="middle">
+<path d="M110 30v44c0 10 38 18 85 18s85-8 85-18V30z" fill="#fff"/><ellipse cx="195" cy="30" rx="85" ry="18" fill="#b9c8ff"/><text x="195" y="74">Database</text>
+<path d="M110 160h142l28 28v44H110z" fill="#fff"/><path d="M252 160v28h28z" fill="#b9c8ff"/><text x="195" y="204">File .sql lokal</text>
+<rect x="110" y="300" width="170" height="70" rx="8" fill="#fff"/><text x="195" y="341">Git lokal</text>
+<rect x="110" y="438" width="170" height="70" rx="8" fill="#fff"/><text x="195" y="479">Remote tim</text></g>
+<g stroke="#fff" stroke-width="3" fill="none"><path d="M195 98V150" marker-end="url(#a2)"/><path d="M170 238V290" marker-end="url(#a2)"/><path d="M170 376V428" marker-end="url(#a2)"/><path d="M225 432V380" marker-end="url(#a2)"/><path d="M225 294V242" marker-end="url(#a2)"/></g>
+<defs><marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#fff"/></marker><marker id="b2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#ffcf33"/></marker></defs>
+<path d="M104 200H40V58H100" stroke="#ffcf33" stroke-width="4" fill="none" marker-end="url(#b2)"/>
+<g font-family="Inter,sans-serif" font-size="15" font-weight="600" fill="#fff"><text x="207" y="130">Sync Now</text><text x="160" y="270" text-anchor="end">Commit</text><text x="160" y="408" text-anchor="end">Push</text><text x="237" y="270">Pull</text><text x="237" y="408">Pull</text></g>
+<g font-family="Inter,sans-serif" font-size="15" font-weight="600" fill="#ffcf33"><text x="50" y="126">Deploy lewat</text><text x="50" y="145">SQL Editor</text></g></svg>
+</header>
+
+<nav class="scroll" aria-label="Bagian"><a href="#mulai">Mulai</a><a href="#harian">Harian</a><a href="#deploy">Deploy</a><a href="#label">Arti label</a><a href="#gejala">Ada masalah</a><a href="#audit">Audit</a><a href="#jadwal">Jadwal</a></nav>
+
+<section class="band"><div class="rules">
+<p><b>Sync Now sebelum mengedit dan sebelum Deploy</b>Deploy membandingkan file dengan DB saat sync terakhir, bukan DB detik ini.</p>
+<p><b>Jangan Deploy baris berlabel CONFLICT</b>Skripnya akan menimpa versi rekanmu di DB. <a href="#konflik">Selesaikan konfliknya dulu</a>.</p>
+<p><b>Commit minimal sekali sehari</b>Riwayat audit hanya serinci commit-mu. Perubahan di antara dua commit tergabung menjadi satu.</p>
+</div></section>
+
+<section class="band zone" id="mulai"><h2>Pasang sekali, lalu tim tinggal clone</h2>
+<div class="two">
+<div><h3>Maintainer, sekali per repo</h3><ol>
+<li>Klik <b>+</b>, pilih <b>DBX Connection</b>, isi <b>Local Git Repository Path</b>.</li>
+<li>Di <b>DB Scope &amp; Filters</b>, pilih database, schema, dan tipe objek.</li>
+<li>Di <b>Sync &amp; Guards</b>, isi <b>Environment Tag</b> dan branch yang diblokir, misalnya <code>main</code> untuk <code>prod</code>.</li>
+<li>Klik <b>Sync Now</b>. Sync pertama mengambil semua objek.</li>
+<li>Settings &rarr; <b>Generate .dbsync.lock</b>.</li>
+<li>Commit dan push semua <code>.sql</code> beserta <code>.dbsync.json</code> dan <code>.dbsync.lock</code>.</li></ol></div>
+<div><h3>Developer baru</h3><ol>
+<li><code>git clone</code> repo-nya.</li>
+<li>Klik <b>+</b>, pilih koneksi milikmu, isi path hasil clone.</li>
+<li>Tunggu tanda <b>.dbsync.json loaded</b> dan <b>.dbsync.lock</b>, lalu <b>Save Settings</b>.</li>
+<li>Klik <b>Sync Now</b>. Hanya selisihnya yang diambil, tidak dari nol.</li></ol>
+<p class="lead">File lock tidak berisi password, nama koneksi, atau path laptop.</p></div></div></section>
+
+<section class="band" id="harian"><h2>Satu hari kerja</h2>
+<ol class="day">
+<li><b>Pagi: Pull</b>Menu branch &rarr; <b>Pull</b>. Ambil kerja tim dari remote.</li>
+<li><b>Sync Now</b>Ambil perubahan DB. Yang bukan darimu masuk <span class="tag db">EXTERNAL DB</span></li>
+<li><b>Buat branch</b>Menu branch &rarr; isi nama &rarr; <b>Create</b>, misalnya <code>feat/promo-123</code>.</li>
+<li><b>Ubah objek</b>Edit file lalu Deploy, atau jalankan DDL di DBX. Saat <b>Live</b> aktif, DDL dari DBX tercatat otomatis.</li>
+<li><b>Commit</b>Stage <span class="tag me">MY CHANGESET</span>, tulis nomor tiket, lalu <b>Commit &amp; Push</b>.</li>
+</ol>
+<p class="lead">Pintasan: <code>Ctrl+K</code> cari objek, <code>Space</code> stage, <code>Ctrl+Enter</code> commit, <code>Ctrl+Shift+Enter</code> commit dan push, <code>Ctrl+Shift+O</code> ganti workspace.</p></section>
+
+<section class="band zone" id="deploy"><h2>Deploy: plugin menulis skrip, kamu yang menjalankan</h2>
+<ol class="day">
+<li><b>Sync Now</b>Pastikan tidak ada CONFLICT.</li>
+<li><b>Klik Deploy</b>Centang hanya objek milikmu. <b>Safe</b> memilih objek <code>CREATE OR REPLACE</code> saja.</li>
+<li><b>Baca skrip</b>Buka <b>warnings</b>, cari <code>[REVIEW]</code>, dan cek <b>Item Diff</b>.</li>
+<li><b>Jalankan</b><b>Copy SQL Script</b>, lalu tempel di DBX SQL Editor pada koneksi yang benar.</li>
+<li><b>Verify / Re-sync DB</b>Objeknya harus hilang dari daftar Deploy.</li></ol>
+<div class="two"><div><h3>Urutan skrip</h3><p>Types &amp; Sequences, Tables, Indexes, Views, Routines &amp; Packages, Triggers, lalu Drops.</p></div>
+<div><h3>Yang perlu perhatian ekstra</h3><p><code>DROP</code> hanya ikut kalau <b>Include destructive DROP</b> dicentang. Untuk tabel, skrip otomatis hanya menangani beda kolom; constraint dan opsi lain perlu ditulis manual.</p></div></div></section>
+
+<section class="band" id="label"><h2>Arti label di daftar perubahan</h2>
+<table class="stack"><thead><tr><th>Label</th><th>Artinya</th><th>Yang kamu lakukan</th></tr></thead><tbody>
+<tr><td><span class="tag me">MY CHANGESET</span></td><td>Perubahanmu sendiri, dari edit file atau DDL di DBX.</td><td>Stage, lalu commit.</td></tr>
+<tr><td><span class="tag db">EXTERNAL DB</span></td><td>Perubahan dari orang lain yang ditemukan Sync Now.</td><td>Sepakati siapa yang commit. <a href="#eksternal">Caranya</a></td></tr>
+<tr><td><span class="tag">EXT+</span></td><td>Kamu mengedit di atas perubahan orang lain.</td><td>Cek diff. Commit-mu ikut membawa perubahan mereka.</td></tr>
+<tr><td><span class="tag bad">CONFLICT</span></td><td>File-mu dan DB sama-sama berubah. File-mu tidak ditimpa.</td><td><a href="#konflik">Pilih salah satu dari tiga jalan</a></td></tr>
+</tbody></table></section>
+
+<section class="band zone" id="gejala"><h2>Apa yang kamu lihat?</h2>
+<ul class="find" id="find"></ul>
+<h3 style="margin-top:32px">Cara membaca diagram di bawah</h3>
+<p class="lead">Kolom adalah langkah, dari kiri ke kanan. Baris menunjukkan versi yang ada di tiap tempat. Kotak bergaris tepi baru saja berubah.</p>
+<div class="key"><span class="v">v1 awal</span><span class="v d">v2 rekan</span><span class="v m">v2 kamu</span><span class="v x">gabungan</span><span class="v n">tidak ada</span></div></section>
+
+<section class="band" id="cases">
+<article class="case" id="konflik"><h2>CONFLICT: kamu dan rekan mengubah objek yang sama</h2>
+<p>Sync Now menolak menimpa file-mu. Label ini muncul lagi di setiap sync sampai isi file sama dengan isi DB. Panel diff membandingkan file-mu dengan commit terakhir, jadi versi rekan dilihat dari DBX.</p>
+<div class="opt">
+<div><h3>Jalan 1: pakai versi rekan</h3><div data-f="k1"></div></div>
+<div><h3>Jalan 2: gabungkan keduanya (paling sering)</h3><div data-f="k2"></div></div>
+<div><h3>Jalan 3: pakai versimu</h3><p>Hanya setelah rekanmu setuju, karena perubahannya hilang dari DB. Untuk tabel, pakai Jalan 2: skrip Deploy tidak tahu kolom yang baru ditambahkan rekan.</p><div data-f="k3"></div></div></div></article>
+
+<article class="case" id="drop"><h2>CONFLICT: objeknya sudah di-drop di DB</h2>
+<p>Kamu sedang mengedit file, sementara orang lain menghapus objeknya. File-mu dipertahankan.</p>
+<div data-f="d1"></div>
+<p>Kalau objeknya masih dibutuhkan, jangan lewat Deploy: untuk tabel, skripnya berupa <code>ALTER</code> ke tabel yang sudah tidak ada. Jalankan isi file <code>.sql</code> lengkap di SQL Editor, lalu Sync Now.</p></article>
+
+<article class="case" id="tambah"><h2>CONFLICT: objek baru dengan nama yang sama</h2>
+<p>Kamu membuat file baru, dan ternyata DB sudah punya objek bernama sama. Kalau isinya memang berbeda tujuan, salin file-mu dan ganti namanya, lalu ambil versi DB.</p>
+<div data-f="t1"></div></article>
+
+<article class="case" id="eksternal"><h2>EXTERNAL DB penuh dengan perubahan orang lain</h2>
+<p>Tentukan satu orang yang meng-commit perubahan bersama. Yang lain cukup mengambilnya lewat Git.</p>
+<div data-f="e1"></div>
+<p>Terlanjur klik <b>Discard</b> padahal rekan belum push? Mulai v0.1.30 cukup <b>Sync Now</b>: versi DB kembali, dan Deploy tidak menawarkan versi lama.</p>
+<p class="warn"><b>Masih memakai v0.1.29? Jangan klik Discard kalau rekan belum push.</b> File kembali ke versi lama, Sync Now berikutnya tidak memperbaikinya, dan Deploy menganggap versi lama sebagai perubahan yang perlu dikirim ke DB. Sebaiknya upgrade.</p>
+<h3 style="margin-top:22px">Sudah terlanjur Discard di v0.1.29?</h3>
+<ol><li>Pull dulu. Kalau rekan sudah push, selesai di sini.</li><li>Kalau belum: hapus file <code>.sql</code>-nya lewat Explorer, lalu tekan <code>r</code> di plugin.</li><li>Klik <b>Discard</b> di baris file itu. Langkah ini membuat plugin mau mengambil ulang.</li><li>Hapus file-nya sekali lagi, lalu <b>Sync Now</b>. Versi DB kembali.</li></ol></article>
+
+<article class="case" id="nama"><h2>File trigger PostgreSQL berganti nama</h2>
+<p>Mulai v0.1.30 file trigger bernama <code>&lt;tabel&gt;__&lt;trigger&gt;.sql</code>, sehingga trigger bernama sama di tabel berbeda tidak lagi saling menimpa. Ini terjadi sekali, pada Sync Now pertama. Git menampilkannya sebagai file lama yang hilang dan file baru di EXTERNAL DB.</p>
+<ol><li>Pastikan semua anggota sudah memakai v0.1.30. Versi lama akan mengembalikan nama lama.</li><li>Satu orang menjalankan <b>Sync Now</b>, klik <b>Stage</b> di grup EXTERNAL DB, lalu commit dan push. File lama dan baru harus masuk commit yang sama.</li><li>Yang lain cukup Pull. Bila sudah terlanjur Sync Now, klik <b>&amp; Pull</b> di grup EXTERNAL DB.</li></ol>
+<p>File lama yang sedang kamu edit tidak dihapus dan diberi label CONFLICT. Deploy atau Discard editannya; Sync Now berikutnya merapikan file lama itu.</p>
+<p>Tabel atau objek lain yang namanya hanya beda huruf besar/kecil, misalnya <code>"Users"</code> dan <code>users</code>, juga mendapat file sendiri: <code>users~3fa9c1.sql</code>.</p></article>
+
+<article class="case" id="hapus"><h2>Muncul dialog &ldquo;Delete N local file(s)?&rdquo;</h2>
+<p>Sync tidak menemukan objek yang sebelumnya ada. Belum ada file yang dihapus sampai kamu menyetujui. Dialog ini ada mulai v0.1.30.</p>
+<table class="stack"><thead><tr><th>Kemungkinan</th><th>Cara cek</th><th>Tindakan</th></tr></thead><tbody>
+<tr><td>Koneksi atau schema salah</td><td>Hampir semua objek hilang sekaligus</td><td><b>Cancel</b>, perbaiki Settings, Sync Now</td></tr>
+<tr><td>Hak akses dicabut (Oracle)</td><td>Tanya DBA, atau cek objek memakai user pemiliknya</td><td><b>Cancel</b>, minta grant dikembalikan</td></tr>
+<tr><td>Memang sudah di-drop</td><td>Ada tiket atau konfirmasi rekan</td><td><b>Delete</b>, lalu commit penghapusannya</td></tr></tbody></table>
+<p>Terlanjur dihapus tetapi belum di-commit? Klik <b>Discard</b> di barisnya. File kembali dari Git.</p></article>
+
+<article class="case" id="pull"><h2>Pull atau Push ditolak</h2>
+<div class="two"><div><h3>&ldquo;local changes would be overwritten&rdquo;</h3><p>Ada file yang belum di-commit dan juga berubah di remote.</p><ul><li>File di EXTERNAL DB: klik <b>&amp; Pull</b> di grup itu.</li><li>File milikmu: commit dulu, lalu ikuti langkah di sebelah.</li></ul></div>
+<div><h3>&ldquo;Not possible to fast-forward&rdquo; atau &ldquo;rejected&rdquo;</h3><p>Kamu dan rekan sama-sama sudah commit. Tombol Pull tidak bisa menggabungkan, jadi pakai terminal:</p>
+<div class="code"><pre>git pull --no-rebase
+git push</pre></div></div></div>
+<div data-f="p1"></div></article>
+
+<article class="case" id="lock"><h2>Git melaporkan konflik saat merge</h2>
+<div class="two"><div><h3>Di file .dbsync.lock</h3><p>Jangan diedit manual. Ambil versi remote, lalu biarkan plugin memperbaruinya.</p>
+<div class="code"><pre>git checkout --theirs -- .dbsync.lock
+git add .dbsync.lock
+git commit --no-edit</pre></div>
+<p style="margin-top:10px">Setelah itu Sync Now, lalu Settings &rarr; <b>Sync .dbsync.lock</b>, commit, dan push.</p></div>
+<div><h3>Di file .sql</h3><ol><li>Buka di VS Code, pilih atau gabungkan bagian bertanda <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code>.</li><li><code>git add</code> file-nya, lalu <code>git commit --no-edit</code>.</li><li>Sync Now. Kalau hasil gabungan belum ada di DB, Deploy objek itu.</li></ol></div></div></article>
+
+<article class="case" id="guard"><h2>Commit diblokir Branch-Env Guard</h2>
+<p>Workspace dengan environment itu tidak boleh commit langsung ke branch ini. Buat branch baru dari menu branch, commit di sana, lalu buka pull request. Tombol <b>Override &amp; Continue</b> hanya untuk keadaan darurat yang sudah disetujui.</p></article>
+
+<article class="case" id="gagal"><h2>&ldquo;N file(s) failed, see log&rdquo;</h2>
+<p>File sedang dikunci program lain, atau disk penuh. Tutup editor yang membukanya, buka log lewat ikon terminal untuk melihat nama file, lalu Sync Now lagi. File yang gagal otomatis diambil ulang mulai v0.1.30.</p></article>
+
+<article class="case" id="rollback"><h2>Deploy bermasalah, perlu kembali ke versi lama</h2>
+<div data-f="r1"></div>
+<div class="code"><pre>$f = "app/procedures/hitung_promo.sql"
+$x = git rev-list -1 --first-parent --before="2026-12-24 23:59:59" HEAD
+git restore --source $x -- $f</pre></div>
+<p class="warn"><b>Untuk tabel, ini hanya mengembalikan struktur.</b> Data di kolom yang sudah di-drop tidak ikut kembali. Pemulihan data harus dari backup DB.</p></article>
+</section>
+
+<section class="band zone" id="audit"><h2>Audit: siapa, kapan, dan apa bedanya</h2>
+<p class="lead">Jalankan di PowerShell dari folder repo. Ganti path dan tanggal contohnya. Di VS Code, panel Timeline menampilkan riwayat yang sama.</p>
+<div class="two">
+<div><h3>Riwayat satu objek</h3><div class="code"><pre>$f = "app/procedures/hitung_promo.sql"
+git log --follow --date=iso --format="%h %cd %an | %s" -- $f</pre></div></div>
+<div><h3>Isi pada tanggal X</h3><div class="code"><pre>$x = git rev-list -1 --first-parent --before="2026-12-24 23:59:59" HEAD
+git show "${x}:$f"</pre></div></div>
+<div><h3>Beda tanggal X dan Y</h3><div class="code"><pre>$y = git rev-list -1 --first-parent --before="2026-12-27 23:59:59" HEAD
+git diff $x $y -- $f
+git diff --name-status $x $y</pre></div><p class="lead">Baris terakhir mendaftar semua objek yang berubah.</p></div>
+<div><h3>Tanggal X dengan kondisi sekarang</h3><p>Klik Sync Now dulu.</p><div class="code"><pre>git diff $x -- $f</pre></div></div></div>
+<table class="stack"><thead><tr><th>Pertanyaan auditor</th><th>Git menjawab</th><th>Sumber yang pasti</th></tr></thead><tbody>
+<tr><td>Apa yang berubah?</td><td>Ya, sampai tingkat baris</td><td>Git</td></tr>
+<tr><td>Kapan berubah di DB?</td><td>Perkiraan: tanggal commit</td><td>Audit DB</td></tr>
+<tr><td>Siapa yang menjalankan DDL?</td><td>Tidak, hanya siapa yang commit</td><td>Oracle <code>AUDIT</code>, PostgreSQL <code>pgaudit</code></td></tr></tbody></table></section>
+
+<section class="band" id="jadwal"><h2>Jadwal rutin</h2>
+<div class="grid">
+<div><h3>Setiap hari</h3><ul><li>Pull dan Sync Now di awal kerja</li><li>Tidak ada CONFLICT tersisa saat pulang</li><li>Commit dan push dengan nomor tiket</li></ul></div>
+<div><h3>Setiap deploy</h3><ul><li>Commit kondisi DB sebelum deploy</li><li>Semua peringatan di skrip sudah dibaca</li><li>Verify / Re-sync, lalu commit hasilnya</li></ul></div>
+<div><h3>Setiap minggu</h3><ul><li>Satu orang merapikan EXTERNAL DB yang belum di-commit</li><li>Buka Deploy: selisih yang tidak dikenal harus dijelaskan</li><li>Pastikan semua anggota memakai versi plugin yang sama</li></ul></div></div>
+<p class="warn"><b>Jangan mencampur versi plugin.</b> v0.1.29 masih menyimpan trigger PostgreSQL bernama sama dalam satu file, dan akan mengembalikan nama file lama ke repo.</p>
+<p class="lead" style="margin-top:20px">Mengacu pada v0.1.30 (kandidat, belum rilis), 27 Desember 2026. Langkah konflik diuji pada mesin sync, perintah Git diuji di repo percobaan. Nama objek dan tanggal hanya contoh.</p></section>
+
+<script>
+{
+const A=['','v1 awal'],D=['d','v2 rekan'],M=['m','v2 kamu'],X=['x','gabungan'],N=['n','tidak ada'];
+// [judul langkah, DB, file, commit terakhir, status, buruk?]
+const F={
+k1:[['Keadaan awal',D,M,A,'CONFLICT',1],['Hapus file lewat Explorer',D,N,A,'Belum selesai'],['Sync Now',D,D,A,'EXTERNAL DB'],['Commit',D,D,D,'Selesai']],
+k2:[['Keadaan awal',D,M,A,'CONFLICT',1],['Salin file-mu ke luar repo, hapus aslinya, Sync Now',D,D,A,'EXTERNAL DB'],['Masukkan perubahanmu ke file',D,X,A,'EXT+'],['Deploy, jalankan, Sync Now',X,X,A,'Sama dengan DB'],['Commit',X,X,X,'Selesai']],
+k3:[['Keadaan awal',D,M,A,'CONFLICT',1],['Simpan DDL versi rekan dari DBX',D,M,A,'Cadangan aman'],['Deploy objek ini, jalankan',M,M,A,'Menunggu sync'],['Sync Now',M,M,A,'Sama dengan DB'],['Commit',M,M,M,'Selesai']],
+d1:[['Keadaan awal',N,M,A,'CONFLICT',1],['Discard file-mu',N,A,A,'Belum selesai'],['Sync Now, setujui bila ditanya',N,N,A,'File terhapus'],['Commit',N,N,N,'Selesai']],
+t1:[['Keadaan awal',D,M,N,'CONFLICT',1],['Salin file-mu, lalu Discard',D,N,N,'Belum selesai'],['Sync Now',D,D,N,'EXTERNAL DB'],['Commit',D,D,D,'Selesai']],
+e1:[['Rekan mengubah DB, kamu Sync Now',D,D,A,'EXTERNAL DB'],['Rekan commit dan push',D,D,A,'Tanda ↓1 setelah Fetch'],['Klik & Pull di grup EXTERNAL DB',D,D,D,'Selesai']],
+r1:[['Versi baru bermasalah',M,M,M,'Perlu rollback',1],['git restore ke tanggal X',M,A,M,'MY CHANGESET'],['Deploy, jalankan, Sync Now',A,A,M,'Sama dengan DB'],['Commit "rollback"',A,A,A,'Selesai']]};
+const P=[['Kamu dan rekan sudah commit',M,D,'Pull ditolak',1],['git pull --no-rebase',X,D,'Sudah digabung'],['git push',X,X,'Selesai']];
+const cell=(c,p)=>`<td><span class="v ${c[0]}${p&&p[1]!==c[1]?' ch':''}">${c[1]}</span></td>`;
+const grid=(s,rows)=>`<div class="flow" tabindex="0" role="region" aria-label="Diagram langkah" style="--w:${92+s.length*138}px"><table><thead><tr><th></th>${s.map(x=>`<th>${x[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((r,i)=>`<tr><td>${r}</td>${s.map((x,j)=>cell(x[i+1],j?s[j-1][i+1]:null)).join('')}</tr>`).join('')}<tr><td>Status</td>${s.map(x=>`<td class="st${x[rows.length+2]?' bad':''}">${x[rows.length+1].replace('&','&amp;')}</td>`).join('')}</tr></tbody></table></div>`;
+document.querySelectorAll('[data-f]').forEach(e=>{const k=e.dataset.f;e.innerHTML=k==='p1'?grid(P,['Git lokal','Remote']):grid(F[k],['Database','File kamu','Commit kamu'])});
+const G=[['konflik','CONFLICT, dan rekan juga mengubah objeknya'],['drop','CONFLICT, dan objeknya sudah di-drop'],['tambah','CONFLICT pada objek baru'],['eksternal','EXTERNAL DB berisi banyak file'],['eksternal','Setelah Discard, Deploy ingin mengirim versi lama (v0.1.29)'],['nama','File trigger PostgreSQL berganti nama'],['hapus','Dialog “Delete N local file(s)?”'],['pull','Pull gagal atau push ditolak'],['lock','Konflik di .dbsync.lock atau .sql saat merge'],['guard','Branch-Env Guard Warning'],['gagal','File failed, see log'],['rollback','Perlu kembali ke versi lama'],['audit','Auditor bertanya riwayat proc']];
+document.getElementById('find').innerHTML=G.map(g=>`<li><a href="#${g[0]}">${g[1]}</a></li>`).join('');
+document.querySelectorAll('.code').forEach(c=>{const b=document.createElement('button');b.type='button';b.textContent='Salin';b.onclick=async()=>{const t=c.querySelector('pre');try{await navigator.clipboard.writeText(t.textContent);b.textContent='Tersalin'}catch{const r=document.createRange();r.selectNodeContents(t);const s=getSelection();s.removeAllRanges();s.addRange(r);b.textContent='Tekan Ctrl+C'}setTimeout(()=>b.textContent='Salin',1600)};c.append(b)});
+}
+</script></body></html>

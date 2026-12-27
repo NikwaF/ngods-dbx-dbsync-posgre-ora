@@ -11,6 +11,7 @@ type ParsedDDL struct {
 	Type   ObjectType `json:"type,omitempty"`
 	Schema string     `json:"schema,omitempty"`
 	Name   string     `json:"name,omitempty"`
+	Table  string     `json:"table,omitempty"` // PG triggers only, see ResolvePGTrigger
 	// NeedsSchemaReconcile is true when the statement could affect multiple objects
 	// (e.g. ALTER TABLE touching implicit indexes/constraints, or anonymous PL/SQL block).
 	NeedsSchemaReconcile bool `json:"needsSchemaReconcile"`
@@ -36,6 +37,11 @@ var (
 	// Matches RENAME [TABLE] <OLD> TO <NEW>
 	reRename = regexp.MustCompile(`(?i)^\s*RENAME\s+(?:TABLE\s+)?([^\s;]+)\s+TO\s+([^\s;]+)`)
 )
+
+// Ref returns the object the statement is about.
+func (p ParsedDDL) Ref(database string) ObjectRef {
+	return ObjectRef{Database: database, Schema: p.Schema, Type: p.Type, Name: p.Name, Signature: p.Table}
+}
 
 // ParseDDLStatement inspects SQL text and returns a ParsedDDL if it looks like DDL.
 // Returns nil for SELECT/INSERT/UPDATE/DELETE and other non-DDL statements.

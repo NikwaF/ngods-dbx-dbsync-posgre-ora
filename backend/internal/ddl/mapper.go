@@ -17,11 +17,14 @@ var (
 // - Single DB: <schema>/<type>/<name>.sql
 // - Multi DB:  <database>/<schema>/<type>/<name>.sql
 // - Overloaded PG routine: <name>__<sanitized_signature>.sql
+// - PG trigger: <table>__<name>.sql
 // - Optional baseDir prefix from .dbsync.json
 func RelativePath(ref ObjectRef, baseDir string, multiDB bool, overloaded bool, lowercase bool) string {
 	schema := sanitizeSegment(ref.Schema, lowercase)
 	name := sanitizeSegment(ref.Name, lowercase)
-	if overloaded && ref.Signature != "" {
+	if ref.Type == TypeTrigger {
+		name = triggerFileName(ref, lowercase)
+	} else if overloaded && ref.Signature != "" {
 		sig := sanitizeSignature(ref.Signature, lowercase)
 		if sig != "" {
 			name = name + "__" + sig
@@ -36,6 +39,14 @@ func RelativePath(ref ObjectRef, baseDir string, multiDB bool, overloaded bool, 
 	}
 	parts = append(parts, schema, string(ref.Type), name+".sql")
 	return strings.Join(parts, "/")
+}
+
+func triggerFileName(ref ObjectRef, lowercase bool) string {
+	name := sanitizeSegment(ref.Name, lowercase)
+	if ref.Signature == "" {
+		return name // Oracle trigger names are unique per schema
+	}
+	return sanitizeSegment(ref.Signature, lowercase) + "__" + name
 }
 
 // AbsolutePath converts a forward-slash relative path to an OS absolute path under repoPath.

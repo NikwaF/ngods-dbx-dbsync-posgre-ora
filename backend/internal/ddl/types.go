@@ -21,11 +21,20 @@ const (
 
 // ObjectRef uniquely identifies a database object.
 type ObjectRef struct {
-	Database  string     `json:"database,omitempty"`
-	Schema    string     `json:"schema"`
-	Type      ObjectType `json:"type"`
-	Name      string     `json:"name"`
-	Signature string     `json:"signature,omitempty"` // For PG overloaded functions/procedures
+	Database string     `json:"database,omitempty"`
+	Schema   string     `json:"schema"`
+	Type     ObjectType `json:"type"`
+	Name     string     `json:"name"`
+	// Signature tells PG objects of the same name apart: the argument list of a routine, or the
+	// table of a trigger (trigger names are only unique per table). Empty for everything else.
+	Signature string `json:"signature,omitempty"`
+}
+
+// LegacyTriggerKey returns the key under which versions before 0.1.30 tracked a PG trigger,
+// without its table.
+func (r ObjectRef) LegacyTriggerKey() string {
+	r.Signature = ""
+	return r.Key()
 }
 
 // Key returns a canonical stable key for state tracking and deduplication.

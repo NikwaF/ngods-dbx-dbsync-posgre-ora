@@ -1,0 +1,6 @@
+package state
+import ("testing";"os";"path/filepath")
+func TestZLockMarkers(t *testing.T){ d:=t.TempDir()
+ l:=func(h string)string{return "public/views/v.sql\tdb\tpublic\tviews\tv\t\tfp"+h+"\thash"+h+"\tblob"+h+"\n"}
+ os.WriteFile(filepath.Join(d,LockFileName),[]byte("# dbsync-lock\tv1\n<<<<<<< HEAD\n"+l("OURS")+"=======\n"+l("THEIRS")+">>>>>>> x\n"),0644)
+ lf,_,err:=ReadLockFile(d); t.Log("LOCK err:",err); for _,o:=range lf.Objects{t.Log(o.Fingerprint)} }

@@ -1,0 +1,42 @@
+package sync
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ngods/dbsync-dbx/internal/config"
+	"github.com/ngods/dbsync-dbx/internal/ddl"
+)
+
+// Discard on an External DB Update restores the committed file. The next Sync Now must bring the
+// DB version back; today the file stays old and Deploy wants to send it to the DB.
+func TestDiscardExternalThenSyncRestoresDBVersion(t *testing.T) {
+	e, ws, cfg := newTestEngine(t, config.DialectPostgres)
+	obj := func(body, fp string) []ddl.SchemaObject {
+		return []ddl.SchemaObject{buildSchemaObject("db", "app", ddl.TypeView, "x", "", "CREATE OR REPLACE VIEW app.x AS SELECT "+body+";\n", fp)}
+	}
+	path := filepath.Join(ws.RepoPath, "app", "views", "x.sql")
+	apply := func(o []ddl.SchemaObject) {
+		if _, err := e.ApplySnapshotWithOrigin(ws, cfg, o, false, true, OriginExternal, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(obj("1", "f1"))
+	head, err := os.ReadFile(path) // committed version
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(obj("2", "f2")) // someone else changed the DB
+
+	if err := os.WriteFile(path, head, 0o644); err != nil { // what git restore does
+		t.Fatal(err)
+	}
+	if err := e.InvalidateDiscardedExternal(ws.ID, map[string]bool{"app/views/x.sql": true}, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	apply(obj("2", "f2")) // Sync Now fetches it again
+	if got, _ := os.ReadFile(path); string(got) != obj("2", "f2")[0].DDL {
+		t.Fatalf("file still holds the old version: %q", got)
+	}
+}

@@ -4,11 +4,21 @@ Dokumen ringkas untuk melanjutkan pengembangan di sesi baru tanpa kehilangan kon
 
 ---
 
-## 1. Status Saat Ini (`v0.1.29`)
+## 1. Status Saat Ini (`v0.1.30`, belum di-commit dan belum rilis)
 
 - **Workspace:** `D:\ngods\dbsync-dbx`
-- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.29-windows-x64.dbxp` (unsigned review candidate)
-- **Baru di `v0.1.29` (Fix Oracle Incremental Sync Loop, Chunk Truncation, `BIN$%`, & `TYPE BODY`):**
+- **Plugin terakhir ter-package:** `dist\io.ngods.dbsync-0.1.30-windows-x64.dbxp` (unsigned review candidate)
+- **Baru di `v0.1.30` (keandalan sync & deploy, prioritas 1 dari [review v0.1.29](handoff-v0.1.30/HANDOFF.md)):**
+  - **Penghapusan perlu konfirmasi** (`delete_guard.go`, RPC `dbsync/apply/confirmDeletes`): semua objek hilang, lebih dari 10% (minimal 5), atau penghapusan apa pun di Oracle (`ALL_OBJECTS` juga menyembunyikan objek saat grant dicabut). Polling dan realtime hanya memberi peringatan.
+  - **Drop Oracle oleh orang lain kini terdeteksi** (`api.ts` meneruskan `complete` untuk kedua dialek), selalu lewat konfirmasi di atas.
+  - **File gagal tulis dicoba lagi** (`files.go`): state hanya diperbarui untuk file yang benar-benar tertulis; menimpa file lama memakai temp + rename. Tidak ada lock yang ditahan saat menulis file.
+  - **Deploy tabel dibandingkan dengan snapshot DB terakhir** (`GitBlobSHA1` + `git cat-file --batch`), bukan HEAD. Bila blob tidak ada di Git: fallback ke HEAD dengan peringatan.
+  - **Normalisasi tidak lagi merusak DDL** (`physical.go`): klausa storage/tablespace hanya dibuang di tempat klausa itu bisa muncul. Panjang `VARCHAR2(n CHAR)` Oracle memakai `CHAR_LENGTH`.
+  - **Pengambilan ulang satu kali** (`fingerprint_rev.go`): fingerprint objek yang terdampak diberi akhiran `|r2`.
+  - **Discard tidak lagi membuat file tertinggal** (`discard.go`): isi file setelah discard menjadi baseline baru dengan fingerprint kosong, jadi `Sync Now` menulis versi DB lagi tanpa konflik palsu dan Deploy tidak menawarkan versi lama. Pengecualian: discard yang kembali ke edit lokal yang sudah di-stage tidak mengubah baseline. Objek yang sudah di-drop dilacak lagi (`ExternalEntry.Ref`) agar Deploy tidak menawarkan membuatnya ulang. `ReconcilePulled` menangani `Discard & Pull` di repo tanpa `.dbsync.lock`.
+  - **File trigger PG bernama `<tabel>__<trigger>.sql`**: nama tabel disimpan di `ObjectRef.Signature`, jadi format lock tidak berubah. Penggantian nama satu kali ada di `rename.go`: diproses sebelum `holdDeletes`, dan file dengan edit lokal tetap disimpan (konflik `renamed_file`). `DROP TRIGGER … ON <tabel>` di Deploy kini lengkap.
+  - **Nama PG yang hanya beda huruf besar/kecil** (`ddl/clash.go`): yang memuat huruf besar mendapat akhiran `~<6 hex>`, hanya bila benar-benar bentrok.
+- **Sebelumnya di `v0.1.29` (Fix Oracle Incremental Sync Loop, Chunk Truncation, `BIN$%`, & `TYPE BODY`):**
   - **Root cause terukur di Oracle `MCGDATA` (`2.091.495` baris `ALL_SOURCE`):** `ora_all_source` 1-query terpotong di `MAX_PAGES = 200` di tengah `PROCEDURE` (`3.907`/`6.836` proc, `0` trigger, `0` type → `3.735` objek hilang) sehingga tiap `Sync Now` melampaui threshold `> 2000` dan fallback full sync terus-menerus; selain itu `applyPayloadChunked` 180 KB membelah `ora_all_source` di tengah object sehingga `49` package body & `483` procedure tertimpa hanya separuh belakangnya.
   - **Fix (`oracle.go`, `engine.go`, `main.go`, `api.ts`):**
     - Oracle tidak lagi fallback `useFull = true` di `dbsync/fp/diff` — `OraclePlanner.BuildCatalogPlan` mem-batch `ALL_SOURCE` per `(OWNER, TYPE, NAME IN (...))` (`15` untuk `PACKAGE BODY`, `60` untuk tipe lain) dan menentukan selective vs full-schema secara independen per tipe metadata (`oraTableFullThreshold = 1000`, `oraMetadataFullThreshold = 500`).

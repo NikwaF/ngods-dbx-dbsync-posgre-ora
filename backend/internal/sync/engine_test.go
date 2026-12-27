@@ -569,6 +569,14 @@ func TestAttributionExternalConflictAndDiscard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The only tracked object vanished, so the delete guard asks for confirmation first.
+	if finConflict.PendingDelete == nil {
+		t.Fatalf("expected deletion to be held, got %+v", finConflict)
+	}
+	finConflict, err = engine.ConfirmPendingDeletes(ws, cfg, "app", finConflict.PendingDelete.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(finConflict.Conflicts) != 1 || len(finConflict.Deleted) != 0 {
 		t.Fatalf("expected dropped_in_db conflict and 0 deleted, got %+v", finConflict)
 	}
@@ -631,7 +639,7 @@ func TestAttributionExternalConflictAndDiscard(t *testing.T) {
 	}}, false, true, OriginExternal, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.InvalidateDiscardedExternal(ws.ID, map[string]bool{viewPath: true, newPath: true}, map[string]bool{newPath: true}); err != nil {
+	if _, err := engine.InvalidateDiscardedExternal(ws, map[string]bool{viewPath: true, newPath: true}, map[string]bool{newPath: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	st, _ = store.LoadState(ws.ID)

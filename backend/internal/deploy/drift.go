@@ -33,9 +33,11 @@ type DriftItem struct {
 	Schema       string         `json:"schema"`
 	Type         ddl.ObjectType `json:"type"`
 	Name         string         `json:"name"`
+	Signature    string         `json:"signature,omitempty"` // routine arguments, or the table of a PG trigger
 	Kind         DriftKind      `json:"kind"`
 	ExpectedHash string         `json:"expectedHash,omitempty"`
 	LocalHash    string         `json:"localHash,omitempty"`
+	SnapshotOID  string         `json:"snapshotOid,omitempty"` // Git blob id of the last synced DB snapshot
 	Reason       string         `json:"reason,omitempty"`
 	Replaceable  bool           `json:"replaceable,omitempty"`
 	DeployOrder  int            `json:"deployOrder,omitempty"`
@@ -183,6 +185,7 @@ func DetectDriftWithGit(
 								Schema:       obj.Ref.Schema,
 								Type:         obj.Ref.Type,
 								Name:         obj.Ref.Name,
+								Signature:    obj.Ref.Signature,
 								Kind:         DriftDeleted,
 								ExpectedHash: obj.ContentHash,
 								Reason:       "Local file deleted (object still tracked in DB state)",
@@ -215,9 +218,11 @@ func DetectDriftWithGit(
 						Schema:       obj.Ref.Schema,
 						Type:         obj.Ref.Type,
 						Name:         obj.Ref.Name,
+						Signature:    obj.Ref.Signature,
 						Kind:         DriftModified,
 						ExpectedHash: obj.ContentHash,
 						LocalHash:    localHash,
+						SnapshotOID:  obj.GitBlobSHA1,
 						Reason:       "Local SQL differs from last synced DB snapshot",
 					}))
 					mu.Unlock()
@@ -260,7 +265,7 @@ func DetectDriftWithGit(
 		if _, exists := trackedPaths[strings.ToLower(relSlash)]; exists {
 			return
 		}
-		ref, ok := parseObjectRefFromPath(relSlash, basePrefix, multiDB, ws.DefaultDatabase)
+		ref, ok := parseObjectRefFromPath(relSlash, basePrefix, multiDB, ws.DefaultDatabase, cfg.Dialect)
 		if !ok {
 			return
 		}
@@ -278,6 +283,12 @@ func DetectDriftWithGit(
 		if err != nil {
 			return
 		}
+		if cfg.Dialect == config.DialectPostgres && ref.Type == ddl.TypeTrigger {
+			// The statement is exact; a file name cannot tell a__b + c from a + b__c.
+			if name, _, table, ok := ddl.ParsePGTrigger(string(data)); ok {
+				ref.Name, ref.Signature = name, table
+			}
+		}
 		norm := ddl.NormalizeDDL(string(data), cfg.Dialect, ref.Type, cfg.Normalization)
 		localHash := ddl.HashDDL(norm)
 		report.Items = append(report.Items, enrichItem(DriftItem{
@@ -287,6 +298,7 @@ func DetectDriftWithGit(
 			Schema:    ref.Schema,
 			Type:      ref.Type,
 			Name:      ref.Name,
+			Signature: ref.Signature,
 			Kind:      DriftAdded,
 			LocalHash: localHash,
 			Reason:    "New SQL file in repo not yet tracked in DB state",
@@ -406,7 +418,7 @@ func deployPhaseLabel(it DriftItem) string {
 	}
 }
 
-func parseObjectRefFromPath(relSlash, basePrefix string, multiDB bool, defaultDB string) (ddl.ObjectRef, bool) {
+func parseObjectRefFromPath(relSlash, basePrefix string, multiDB bool, defaultDB, dialect string) (ddl.ObjectRef, bool) {
 	trimmed := relSlash
 	if basePrefix != "" {
 		prefix := basePrefix + "/"
@@ -439,15 +451,25 @@ func parseObjectRefFromPath(relSlash, basePrefix string, multiDB bool, defaultDB
 	if baseName == "" {
 		return ddl.ObjectRef{}, false
 	}
-	// Strip overload suffix if present (func__int4_text -> func).
+	signature := ""
+	if dialect == config.DialectPostgres {
+		baseName = ddl.TrimPathSuffix(baseName)
+	}
 	if idx := strings.Index(baseName, "__"); idx > 0 {
-		baseName = baseName[:idx]
+		if dialect == config.DialectPostgres && objType == ddl.TypeTrigger {
+			// <table>__<trigger>
+			signature, baseName = baseName[:idx], baseName[idx+2:]
+		} else {
+			// Strip overload suffix (func__int4_text -> func).
+			baseName = baseName[:idx]
+		}
 	}
 	return ddl.ObjectRef{
-		Database: db,
-		Schema:   schema,
-		Type:     objType,
-		Name:     baseName,
+		Database:  db,
+		Schema:    schema,
+		Type:      objType,
+		Name:      baseName,
+		Signature: signature,
 	}, true
 }
 

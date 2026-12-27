@@ -385,15 +385,21 @@ func (s *Store) SyncLockFileForStaged(
 		}
 	}
 
+	lockByPath := make(map[string][]string, len(lockObjs))
+	for k, obj := range lockObjs {
+		low := strings.ToLower(filepath.ToSlash(obj.RelativePath))
+		lockByPath[low] = append(lockByPath[low], k)
+	}
 	deleteByPath := func(rel string) bool {
 		low := strings.ToLower(filepath.ToSlash(rel))
 		removed := false
-		for k, obj := range lockObjs {
-			if strings.ToLower(filepath.ToSlash(obj.RelativePath)) == low {
+		for _, k := range lockByPath[low] {
+			if obj, ok := lockObjs[k]; ok && strings.ToLower(filepath.ToSlash(obj.RelativePath)) == low {
 				delete(lockObjs, k)
 				removed = true
 			}
 		}
+		delete(lockByPath, low)
 		return removed
 	}
 
@@ -417,6 +423,8 @@ func (s *Store) SyncLockFileForStaged(
 		if obj, ok := localByPath[strings.ToLower(normPath)]; ok {
 			deleteByPath(normPath)
 			lockObjs[obj.Key] = obj
+			low := strings.ToLower(normPath)
+			lockByPath[low] = append(lockByPath[low], obj.Key)
 			touched = true
 		}
 	}
@@ -432,6 +440,16 @@ func (s *Store) SyncLockFileForStaged(
 			}, nil
 		}
 		return false, LockSummary{Exists: false}, nil
+	}
+
+	// Upgrade entries that only differ by fingerprint format, so new clones skip the one-time
+	// refetch. Content is identical, hence nothing unstaged leaks into the lockfile.
+	for k, lockObj := range lockObjs {
+		if obj, ok := st.Objects[k]; ok && obj.ContentHash == lockObj.ContentHash && obj.RelativePath == lockObj.RelativePath &&
+			ddl.NewerFingerprint(obj.Fingerprint, lockObj.Fingerprint) {
+			lockObj.Fingerprint = obj.Fingerprint
+			lockObjs[k] = lockObj
+		}
 	}
 
 	summary, err = WriteLockFile(repoPath, hdrDialect, hdrDefaultDB, lockObjs)
@@ -518,11 +536,15 @@ func (s *Store) HydrateOrMergeFromLock(
 
 	next := make(map[string]TrackedObject, len(lf.Objects))
 	preservedDirtyPaths := make(map[string]bool)
+	renamedTriggers := make(map[string]bool) // old keys of PG triggers whose file was renamed locally
 	for k, prev := range st.Objects {
 		low := strings.ToLower(filepath.ToSlash(prev.RelativePath))
 		if low != "" && lowerDirty[low] {
 			next[k] = prev
 			preservedDirtyPaths[low] = true
+			if prev.Ref.Type == ddl.TypeTrigger && prev.Ref.Signature != "" {
+				renamedTriggers[prev.Ref.LegacyTriggerKey()] = true
+			}
 		}
 	}
 
@@ -532,7 +554,19 @@ func (s *Store) HydrateOrMergeFromLock(
 		if low != "" && preservedDirtyPaths[low] {
 			continue
 		}
-		if prev, ok := st.Objects[k]; !ok ||
+		prev, ok := st.Objects[k]
+		if !ok && renamedTriggers[k] && lowerDirty[low] {
+			// A teammate's lockfile still has the old name of a trigger whose rename is not committed
+			// here yet. Its old file is gone, so Deploy would offer to drop the trigger.
+			continue
+		}
+		if ok && prev.ContentHash == lockObj.ContentHash && prev.RelativePath == lockObj.RelativePath &&
+			ddl.NewerFingerprint(prev.Fingerprint, lockObj.Fingerprint) {
+			// Same content, but the lockfile still has the older fingerprint format: taking it
+			// would trigger the one-time refetch again after every pull.
+			lockObj.Fingerprint = prev.Fingerprint
+		}
+		if !ok ||
 			prev.Fingerprint != lockObj.Fingerprint ||
 			prev.ContentHash != lockObj.ContentHash ||
 			prev.GitBlobSHA1 != lockObj.GitBlobSHA1 ||

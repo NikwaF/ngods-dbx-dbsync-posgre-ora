@@ -23,7 +23,7 @@ var (
 	reOraStorage     = regexp.MustCompile(`(?is)\s+STORAGE\s*\((?:[^()]|\([^()]*\))*\)`)
 	reOraTablespace  = regexp.MustCompile(`(?i)\s+TABLESPACE\s+(?:"[^"]+"|[A-Za-z0-9_#$]+)`)
 	reOraPhysical    = regexp.MustCompile(`(?i)\s+(?:PCTFREE|PCTUSED|INITRANS|MAXTRANS)\s+\d+`)
-	reOraLogging     = regexp.MustCompile(`(?i)\s+(?:NOCOMPRESS|COMPRESS(?:\s+BASIC|\s+FOR\s+[A-Z0-9_\s]+)?|LOGGING|NOLOGGING|BUFFER_POOL\s+[A-Z0-9_]+|FLASH_CACHE\s+[A-Z0-9_]+|CELL_FLASH_CACHE\s+[A-Z0-9_]+)`)
+	reOraLogging     = regexp.MustCompile(`(?i)\s+(?:NOCOMPRESS|COMPRESS(?:\s+BASIC|\s+FOR\s+(?:ALL\s+OPERATIONS|DIRECT_LOAD\s+OPERATIONS|OLTP|(?:QUERY|ARCHIVE)(?:\s+(?:LOW|HIGH))?))?|LOGGING|NOLOGGING|BUFFER_POOL\s+[A-Z0-9_]+|FLASH_CACHE\s+[A-Z0-9_]+|CELL_FLASH_CACHE\s+[A-Z0-9_]+)\b`)
 	reOraCollate     = regexp.MustCompile(`(?i)\s+DEFAULT\s+COLLATION\s+"[^"]+"`)
 	reOraTrailingWS  = regexp.MustCompile(`[ \t]+\n`)
 	reMultiBlank     = regexp.MustCompile(`\n{3,}`)
@@ -45,20 +45,27 @@ func NormalizeDDL(raw string, dialect string, objType ObjectType, norm config.No
 		}
 		if norm.StripTablespace && !isRoutineBody {
 			s = rePGTablespaceLine.ReplaceAllString(s, "")
-			s = rePGInlineTS.ReplaceAllString(s, "")
+			s = stripPhysicalAttributes(s, objType, func(clause string) string {
+				return rePGInlineTS.ReplaceAllString(clause, "")
+			})
 		}
 	case config.DialectOracle:
 		s = reOraEditionable.ReplaceAllString(s, "$1")
 		if !isRoutineBody {
 			s = reOraCollate.ReplaceAllString(s, "")
-			if norm.StripStorage {
-				s = reOraSegment.ReplaceAllString(s, "")
-				s = reOraStorage.ReplaceAllString(s, "")
-				s = reOraPhysical.ReplaceAllString(s, "")
-				s = reOraLogging.ReplaceAllString(s, "")
-			}
-			if norm.StripTablespace {
-				s = reOraTablespace.ReplaceAllString(s, "")
+			if norm.StripStorage || norm.StripTablespace {
+				s = stripPhysicalAttributes(s, objType, func(clause string) string {
+					if norm.StripStorage {
+						clause = reOraSegment.ReplaceAllString(clause, "")
+						clause = reOraStorage.ReplaceAllString(clause, "")
+						clause = reOraPhysical.ReplaceAllString(clause, "")
+						clause = reOraLogging.ReplaceAllString(clause, "")
+					}
+					if norm.StripTablespace {
+						clause = reOraTablespace.ReplaceAllString(clause, "")
+					}
+					return clause
+				})
 			}
 		}
 	}

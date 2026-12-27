@@ -45,7 +45,10 @@ Untuk model **shared DB** (mis. semua dev terhubung ke server DB dev/staging yan
   - File yang bersih (clean) diperbarui sesuai `.dbsync.lock` terbaru.
   - File yang sedang kotor / belum di-commit (dirty) tetap mempertahankan state lokal kamu agar tidak muncul konflik palsu.
 - **Sync dari perubahan DB orang lain:** klik **`Sync Now`** → hanya delta yang berubah dibanding state/`.dbsync.lock` yang di-fetch, lalu masuk grup **`EXTERNAL DB`**.
-  - Jika kamu tidak ingin menyimpan perubahan tersebut, gunakan **Discard** atau **Discard & Pull** di header `EXTERNAL DB`.
+  - Jika kamu tidak ingin menyimpan perubahan tersebut, gunakan **Discard** atau **Discard & Pull** di header `EXTERNAL DB`. Mulai `v0.1.30`, `Sync Now` berikutnya mengambil lagi versi DB yang di-discard.
+- **Objek yang hilang dari DB:** bila banyak objek tidak ditemukan (atau di Oracle, berapa pun jumlahnya), `Sync Now` menampilkan daftar dan meminta konfirmasi sebelum menghapus file. Periksa dulu koneksi, filter schema, dan hak akses.
+- **Upgrade ke `v0.1.30`:** sebaiknya seluruh tim upgrade bersamaan. `Sync Now` pertama mengambil ulang objek yang terdampak satu kali. Anggota yang masih memakai versi lama bisa mengembalikan DDL, fingerprint, atau nama file format lama ke repo.
+  - **File trigger PostgreSQL berganti nama** menjadi `<tabel>__<trigger>.sql`. Cukup satu orang yang `Sync Now` → **Stage** di header `EXTERNAL DB` → commit → push (file lama dan baru dalam satu commit); yang lain tinggal pull, atau `Discard & Pull` bila sudah terlanjur sync.
 - **Deploy dari Git → DB:** klik **`↑ Deploy`** → pilih objek (urutan eksekusi `1. Types & Sequences` → `7. Drops`) → salin/export SQL migrasi → jalankan di **DBX SQL Editor** *(karena `host.data:read` bersifat read-only)*.
 
 ### Kalau Terpaksa Commit Lewat Terminal (`git` CLI)

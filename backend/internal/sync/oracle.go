@@ -111,7 +111,7 @@ func (o *OraclePlanner) ParseFingerprints(database string, result QueryResult) (
 				Type:     objType,
 				Name:     name,
 			},
-			Fingerprint: fp,
+			Fingerprint: ddl.OracleFingerprint(objType, fp),
 		})
 	}
 	return out, nil
@@ -280,7 +280,7 @@ ORDER BY OWNER, TYPE, NAME, LINE`, inSchemas, grp.typeClause),
 				ID:       "ora_columns",
 				Purpose:  "columns" + suffix,
 				Database: database,
-				SQL: fmt.Sprintf(`SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.DATA_DEFAULT, c.COLUMN_ID, cc.COMMENTS, c.CHAR_USED
+				SQL: fmt.Sprintf(`SELECT c.OWNER, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, CASE WHEN c.CHAR_USED = 'C' OR c.DATA_TYPE IN ('NVARCHAR2', 'NCHAR') THEN c.CHAR_LENGTH ELSE c.DATA_LENGTH END AS DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.DATA_DEFAULT, c.COLUMN_ID, cc.COMMENTS, c.CHAR_USED
 FROM ALL_TAB_COLUMNS c
 JOIN ALL_TABLES t ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME
 LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME
